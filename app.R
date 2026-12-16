@@ -38,13 +38,26 @@ source("R/open_module.R")
 source("R/blast_module.R")
 source("R/msa_module.R")
 source("R/tree_module.R")
+source("R/tools_module.R")           # External programs page (IQ-TREE, minimap2, trimAl)
 source("R/visual_module.R")
 source("R/barcode_module.R")
 source("R/primer_core.R")
+source("R/primer_pooler_module.R")   # Multiplex / Pooler (sub-tab of the Primer page)
+source("R/multiplex_core.R")          # Ta and multiplex panel selection (no Shiny)
+source("R/tiling_core.R")             # tiled amplicon scheme (no Shiny)
+source("R/multiplex_panel_module.R")   # Multiplex panel (sub-tab of the Primer page)
+source("R/enzymes_data.R")        # restriction enzymes for CAPS / dCAPS
+source("R/dcaps_core.R")
+source("R/dcaps_module.R")
+source("R/snp_core.R")             # ARMS-PCR and KASP primers (no Shiny)
+source("R/snp_module.R")
+source("R/tiling_module.R")        # Tiling panel > Tiling design           # tab "SNP / genotyping" of the Primer page
 source("R/primer_module.R")
 source("R/popgen_core.R")
 source("R/popgen_module.R")
 source("R/genbank_module.R")
+source("R/insilico_pcr_module.R")
+source("R/fusion_module.R")        # Fusion gene annotation (browser side), menu More   # In silico PCR (gel / qPCR curves), menu More
 source("R/project_module.R")
 source("R/help_module.R")
 source("R/tutorial_module.R")
@@ -100,15 +113,27 @@ extras <- list(
   list(id = "open", icon = "eye", name = "Open and view files", name_id = "Buka dan lihat berkas",
        desc = "Just look at files: AB1 chromatograms, FASTA, FASTQ, GenBank, Newick trees and tables. No assembly needed.",
        desc_id = "Cukup membuka berkas: kromatogram AB1, FASTA, FASTQ, GenBank, pohon Newick, dan tabel. Tanpa assembly."),
+  list(id = "newfile", icon = "file-circle-plus", name = "New DNA or RNA file", name_id = "Berkas DNA / RNA baru",
+       desc = "Paste a sequence to make a new file; then add features and primers, design primers or run in silico PCR on it.",
+       desc_id = "Tempel sekuens untuk membuat berkas baru; lalu tambah feature dan primer, desain primer, atau PCR in silico."),
   list(id = "project", icon = "folder-open", name = "Project and report", name_id = "Proyek dan laporan",
        desc = "Save or open the whole project, marker presets, Methods paragraph and HTML report.",
        desc_id = "Simpan atau buka seluruh proyek, preset gen, paragraf Methods, dan laporan HTML."),
   list(id = "genbank", icon = "file-export", name = "GenBank export", name_id = "Ekspor GenBank",
        desc = "FASTA with source modifiers and a feature table for BankIt / table2asn.",
        desc_id = "FASTA dengan source modifier dan feature table untuk BankIt / table2asn."),
+  list(id = "fusion", icon = "link", name = "Fusion gene annotation", name_id = "Anotasi gen fusi",
+       desc = "Annotate Sanger reads of fusion transcripts against two RefSeq transcripts: gene parts, numbered exons, breakpoint and reading frame; save as GenBank or SnapGene.",
+       desc_id = "Anotasi otomatis read Sanger transkrip fusi terhadap dua RefSeq: bagian gen, nomor ekson, breakpoint dan reading frame; simpan GenBank atau SnapGene."),
+  list(id = "ipcr", icon = "vial", name = "In silico PCR", name_id = "PCR in silico",
+       desc = "Test primers and probes on your sequences: conventional PCR as a gel, RT-qPCR and TaqMan as curves, multiplex as one curve per fluorophore channel.",
+       desc_id = "Uji primer dan probe pada sekuens: PCR konvensional berupa gel, RT-qPCR dan TaqMan berupa kurva, multiplex berupa kurva per kanal fluorofor."),
   list(id = "tutorial", icon = "graduation-cap", name = "Tutorial", name_id = "Tutorial",
        desc = "Step-by-step lessons for every tool, with what you need, what to click and what you get.",
        desc_id = "Pelajaran langkah demi langkah untuk setiap alat: apa yang diperlukan, apa yang diklik, dan hasilnya."),
+  list(id = "tools", icon = "screwdriver-wrench", name = "External programs", name_id = "Program eksternal",
+       desc = "IQ-TREE, minimap2 and trimAl: detected automatically; set them up here once.",
+       desc_id = "IQ-TREE, minimap2, dan trimAl: terdeteksi otomatis; atur sekali saja di sini."),
   list(id = "help", icon = "circle-question", name = "Help", name_id = "Bantuan",
        desc = "Installation, use, and what to do about antivirus, slow start and other problems.",
        desc_id = "Instalasi, cara pakai, serta antivirus, buka lambat, dan masalah lain."),
@@ -246,14 +271,21 @@ ui <- navbarPage(
   header = tagList(sangerly_css(), svViewerHead(), home_css,
                    tags$link(rel = "stylesheet", href = img_src("sangerly_embed.css")),   # look used inside the Qt window (active only with ?embed=1)
                    tags$script(src = img_src("sangerly_embed.js")),
+                   tags$link(rel = "stylesheet", href = img_src("sangerly_shell.css")),   # app layout of the browser version: side bar, status bar (www/sangerly_shell.js)
+                   tags$script(src = img_src("sangerly_shell.js")),
                    .sg_ui_head(),                                                        # density, side tabs, drag-to-move (R/ui_helpers.R)
-                   tags$head(tags$link(rel = "icon", type = "image/x-icon", href = "favicon.ico")),
+                   tags$link(rel = "icon", type = "image/x-icon", href = img_src("favicon.ico")),            # www/favicon.ico (the version number avoids an old cached icon)
+                   tags$link(rel = "shortcut icon", type = "image/x-icon", href = img_src("favicon.ico")),
                    # desktop version: if the browser drops the connection (sleeping window), start a new session
                    tags$script(HTML("$(document).on('shiny:disconnected', function(){ setTimeout(function(){ location.reload(); }, 1500); });")),
                    # clicking a card (or the SangeRly name) opens that tab
                    tags$script(HTML("
                      $(document).on('click keydown', '.sg-card', function(e){
                        if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+                       e.preventDefault();
+                       Shiny.setInputValue('go_tab', $(this).data('go'), {priority: 'event'});
+                     });
+                     $(document).on('click', '.sg-gotab', function(e){
                        e.preventDefault();
                        Shiny.setInputValue('go_tab', $(this).data('go'), {priority: 'event'});
                      });
@@ -313,9 +345,13 @@ ui <- navbarPage(
   tabPanel(nav_logo(step("barcode")), value = "barcode", barcodeUI("barcode")),
   tabPanel(nav_logo(step("primer")), value = "primer", primerUI("primer")),
   navbarMenu("More", icon = icon("ellipsis"),
+    tabPanel(extra_title("newfile"), value = "newfile", newFileUI("open")),
     tabPanel(extra_title("project"), value = "project", projectUI("project")),
     tabPanel(extra_title("genbank"), value = "genbank", genbankUI("genbank")),
+    tabPanel(extra_title("fusion"), value = "fusion", fusionUI("fusion")),
+    tabPanel(extra_title("ipcr"), value = "ipcr", insilicoPcrUI("ipcr")),
     tabPanel(extra_title("tutorial"), value = "tutorial", tutorialUI("tutorial")),
+    tabPanel(extra_title("tools"), value = "tools", toolsUI("tools")),
     tabPanel(extra_title("help"), value = "help", helpUI("help")),
     tabPanel(extra_title("about"), value = "about", aboutUI("about")))
 )
@@ -328,8 +364,11 @@ server <- function(input, output, session) {
   asm <- assemblyServer("asm", email = email)
   # the "Use consensus from the assembly" button in the BLAST tab uses the longest contig
   blast <- blastServer("blast", consensus = asm$consensus, email = email)
-  msa <- msaServer("msa", consensus = asm$consensus)
-  open <- openServer("open", msa_add = msa$add, go = function(tab) updateNavbarPage(session, "nav", selected = tab))
+  tools <- toolsServer("tools")                       # external programs: found once, used by the MSA and Phylogeny tabs
+  msa <- msaServer("msa", consensus = asm$consensus, tools = tools)
+  # "Send to Design" / "Send to SNP genotyping" of the Open tab hand the sequences to the Primer tab (primer is created below; it is only used when a button is pressed)
+  open <- openServer("open", msa_add = msa$add, go = function(tab) updateNavbarPage(session, "nav", selected = tab),
+                     to_primer = function(recs, target, cur = 1L, sel = c(0L, 0L), ann = NULL) primer$from_open(recs, target, cur = cur, sel = sel, ann = ann))
   # "Send to MSA" button of the BLAST tab: the hits (and the query) join the sequence list of the MSA tab
   observeEvent(blast$to_msa(), {
     x <- blast$to_msa(); req(x)
@@ -338,7 +377,7 @@ server <- function(input, output, session) {
                              if (x$nq > 0) paste0(" + ", x$nq, " query") else ""), type = "message", duration = 10)
     updateNavbarPage(session, "nav", selected = "msa")
   }, ignoreInit = TRUE)
-  trees <- treeServer("tree", aln_all = msa$aln, aln_trim = msa$trimmed)
+  trees <- treeServer("tree", aln_all = msa$aln, aln_trim = msa$trimmed, tools = tools)
   visualServer("vis", nj = trees$nj, iq = trees$iq)
   popgen <- popgenServer("popgen", aln_trim = msa$trimmed, aln_all = msa$aln)
   barcode <- barcodeServer("barcode", aln_trim = msa$trimmed, aln_all = msa$aln,
@@ -375,6 +414,8 @@ server <- function(input, output, session) {
   proj <- projectServer("project", asm = asm, blast = blast, msa = msa, trees = trees, barcode = barcode, parent_session = session,
                         popgen = popgen)   # popgen: the Methods paragraph describes the Structure analysis
   genbankServer("genbank", pool = msa$pool, marker = proj$marker)
+  insilicoPcrServer("ipcr", pool = msa$pool, incoming = primer$to_ipcr,
+                    go = function() updateNavbarPage(session, "nav", selected = "ipcr"))
   aboutServer("about")
 
   # green ticks on the Home page and in the menu: the steps that already have results
@@ -409,7 +450,11 @@ server <- function(input, output, session) {
     bc <- tryCatch(barcode$result(), error = function(e) NULL)
     pr <- tryCatch(primer$designed(), error = function(e) NULL)
     dims <- function(a) sprintf("%d sequences x %d columns", length(a), nchar(a[[1]]))
+    of <- tryCatch(open$files(), error = function(e) NULL)
+    ofl <- if (is.data.frame(of) && nrow(of) > 0)
+      lapply(seq_len(nrow(of)), function(i) { x <- it(of$name[i], of$type[i], "open", kind = "file"); x$pick <- i; x }) else list()
     nav <- list(
+      grp("open", sprintf("Opened files (%d)", length(ofl)), take(ofl), "open"),
       grp("assembly", "Assembly (consensus)", lapply(take(cn), function(n) it(n, "", "assembly", kind = "sample")), "assembly"),
       grp("blast", "BLAST", if (is.data.frame(res) && nrow(res) > 0) list(it("BLAST hits", sprintf("%d hits", nrow(res)), "blast")) else list(), "blast"),
       grp("seqs", sprintf("Sequences (%d)", length(pid)), lapply(take(pid), function(n) it(n, "", "msa", "Sequences")), "msa", "Sequences"),

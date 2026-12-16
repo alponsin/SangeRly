@@ -33,16 +33,20 @@ MODULES = [
     Module("barcode", "Genetic distances", "DISTANCES", 7, "#475569", "barcode",
            "Distance matrices, barcode gap, PCoA, statistical tests and species identification.", "logo_barcode.png"),
     Module("primer", "Primer mining and design", "PRIMER", 8, "#d99a06", "primer",
-           "Find target sequences in BOLD and NCBI, design primers, check their quality and BLAST them.", "logo_primer.png"),
+           "Find target sequences in BOLD and NCBI, design primers, check their quality and BLAST them; SNP genotyping (ARMS-PCR, RFLP / CAPS / dCAPS, KASP) and multiplex pools.", "logo_primer.png"),
 ]
 BY_KEY = {m.key: m for m in MODULES}
 
 # the "More" tools (tab ids as in app.R)
 EXTRAS = [
     ("open", "Open and view files", "Just look at files: AB1 chromatograms, FASTA, FASTQ, GenBank, Newick trees and tables."),
+    ("newfile", "New DNA or RNA file", "Create a new sequence file (FASTA / GenBank) to edit and annotate."),
     ("project", "Project and report", "Save or open the whole project, marker presets, Methods paragraph and HTML report."),
     ("genbank", "GenBank export", "FASTA with source modifiers and a feature table for BankIt / table2asn."),
+    ("fusion", "Fusion gene annotation", "Find the two genes and the breakpoint of a fusion transcript, with the chromatogram at the breakpoint and its quality checks."),
+    ("ipcr", "In silico PCR", "Test primers on a template: product size, binding sites and mismatches."),
     ("tutorial", "Tutorial", "Step-by-step lessons for every tool."),
+    ("tools", "External programs", "IQ-TREE, trimAl, minimap2 and the other programs SangeRly uses: where they are and whether they work."),
     ("help", "Help", "Installation, use, antivirus, slow start and other problems."),
     ("about", "About and citation", "Versions of the programs, how to cite, and the references of the methods."),
 ]
@@ -70,9 +74,11 @@ SECTIONS = {
                ("Hardy-Weinberg", ["More tests", "Hardy-Weinberg"]), ("Phasing (EM)", ["More tests", "Phasing (EM)"]),
                ("Fst outliers (FDIST)", ["More tests", "Fst outliers (FDIST)"]), "-", ("Result", "Result")],
     "barcode": [("Result (distances and group means)", "Result"), "-", ("Distribution", "Distribution"), ("Box plot", "Box plot"), ("Statistics", "Statistics"), ("PCoA", "PCoA"), "-",
-                ("Distance matrix", "Distance matrix"), ("Per species", "Per species"), ("Max intra vs nearest inter", "Max intra vs nearest inter"),
+                ("Distance matrix", "Distance matrix"), ("Group distances", "Group distances"), ("Per species", "Per species"), ("Max intra vs nearest inter", "Max intra vs nearest inter"),
                 ("Threshold", "Threshold"), "-", ("Identification", "Identification"), ("Tree", "Tree"), ("Pairs", "Pairs")],
-    "primer": [("Find sequences and primers", "mine"), ("Design", "design"), ("Quality", "ana"), ("BLAST", "blast")],
+    "primer": [("Find sequences and primers", "mine"), ("Design", "design"), ("Quality", "ana"), ("BLAST", "blast"),
+               ("Multiplex panel", "panel"), ("Tiling panel (genome)", ["Tiling panel", "Tiling design"]), ("Check / mix oligos", ["Tiling panel", "Check / mix oligos"]), "-",
+                ("ARMS-PCR", ["SNP / genotyping", "ARMS-PCR"]), ("RFLP / CAPS / dCAPS", ["SNP / genotyping", "RFLP / CAPS / dCAPS"]), ("KASP", ["SNP / genotyping", "KASP"])],
 }
 
 

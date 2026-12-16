@@ -17,17 +17,26 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
 # extensions that are picked up when a whole folder is opened
 .op_known_ext <- c("ab1", "abi", "fa", "fasta", "fas", "fna", "ffn", "faa", "fsa", "seq", "fastq", "fq",
                    "gb", "gbk", "gbff", "genbank", "nwk", "newick", "tre", "tree", "treefile", "contree",
-                   "csv", "tsv", "tab", "txt")
+                   "csv", "tsv", "tab", "txt", "dna", "rna")
 
 .op_label <- function(type) {
-  m <- c(ab1 = "AB1 chromatogram", fasta = "FASTA", plain = "Plain sequence", fastq = "FASTQ", genbank = "GenBank",
+  m <- c(ab1 = "AB1 chromatogram", fasta = "FASTA", plain = "Plain sequence", fastq = "FASTQ", genbank = "GenBank", snapgene = "SnapGene (.dna / .rna)",
          newick = "Newick tree", table = "Table", text = "Text", scf = "SCF (not supported)",
          binary = "Binary (not supported)", gz = "Compressed (not supported)", empty = "Empty file")
   out <- unname(m[type]); out[is.na(out)] <- type[is.na(out)]; out
 }
 
-.op_kind <- function(type) {
-  switch(type, ab1 = "ab1", fasta = , plain = "fasta", fastq = "fastq", genbank = "genbank",
+# Which panel shows a file. A FASTA with ONE nucleotide sequence opens in the SnapGene-like viewer (kind "seqview") so features
+# and primers can be marked; a FASTA with two or more sequences (an alignment or a set to align), protein and gapped files open in
+# the alignment editor (kind "fasta"): CLC-like view with No wrap / Auto wrap, and right-click > Set as primer / probe (+/-) / feature.
+.op_kind <- function(type, data = NULL) {
+  if (type %in% c("fasta", "plain")) {
+    r <- if (is.list(data)) data$recs else NULL
+    ok <- is.data.frame(r) && nrow(r) == 1L &&
+          all(.op_seq_kind(r$seq) == "nucleotide") && !any(grepl("[-.*]", r$seq))
+    return(if (isTRUE(ok)) "seqview" else "fasta")
+  }
+  switch(type, ab1 = "ab1", fastq = "fastq", genbank = , snapgene = "seqview",
          newick = "tree", table = "table", text = "text", "msg")
 }
 
@@ -44,6 +53,7 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
   if (length(b) >= 4 && identical(b[1:4], charToRaw("ABIF"))) return("ab1")
   if (length(b) >= 4 && identical(b[1:4], charToRaw(".scf"))) return("scf")
   if (length(b) >= 2 && identical(b[1:2], as.raw(c(0x1f, 0x8b)))) return("gz")
+  if (length(b) >= 14 && b[1] == as.raw(9) && identical(b[6:13], charToRaw("SnapGene"))) return("snapgene")
   if (any(b == as.raw(0))) return("binary")
   txt <- iconv(rawToChar(b), "UTF-8", "UTF-8", sub = "?")
   lines <- strsplit(txt, "\r?\n")[[1]]
@@ -217,6 +227,7 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
       genbank = { gb <- .op_read_genbank(path)
                   pack(.op_recs(vapply(gb, function(g) g$id, ""), vapply(gb, function(g) g$definition, ""),
                                 vapply(gb, function(g) g$seq, "")), gb) },
+      snapgene = list(ok = TRUE, type = "snapgene"),
       newick = .op_read_tree(path),
       table = .op_read_table(path),
       text = list(ok = TRUE, lines = readLines(path, n = 3000L, warn = FALSE)),
@@ -411,6 +422,55 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
   }, true);
 })();"))
 
+# SnapGene-like viewer for GenBank and SnapGene (.dna / .rna) files: www/sangerly_seqview.js (+ _seqio.js, _enzymes.js, .css).
+# The server only sends the bytes of the file; the viewer reads, edits and writes it in the browser, and sends the bytes back on Save.
+.op_sv_asset <- function(p) { f <- file.path("www", p); paste0(p, "?v=", if (file.exists(f)) as.integer(file.mtime(f)) else 0L) }
+.op_sv_head <- function() tagList(
+  tags$link(rel = "stylesheet", href = .op_sv_asset("sangerly_seqview.css")),
+  tags$script(src = .op_sv_asset("sangerly_enzymes.js")),
+  tags$script(src = .op_sv_asset("sangerly_seqio.js")),
+  tags$script(src = .op_sv_asset("sangerly_seqview.js")),
+  tags$script(HTML("
+(function reg(){
+  if (!(window.Shiny && Shiny.addCustomMessageHandler && window.SeqView)) return setTimeout(reg, 40);
+  if (window.__sgvReg) return; window.__sgvReg = true;
+  var views = {};
+  function get(id){
+    if (views[id]) return views[id];
+    var el = document.getElementById(id); if (!el) return null;
+    views[id] = SeqView.mount(el, {
+      onDirty: function(k, d){ Shiny.setInputValue(id + '_dirty', {key: k, dirty: d, n: Math.random()}, {priority: 'event'}); },
+      onSave: function(i){ i.n = Math.random(); Shiny.setInputValue(id + '_save', i, {priority: 'event'}); },
+      onToMsa: function(i){ i.n = Math.random(); Shiny.setInputValue(id + '_msa', i, {priority: 'event'}); },
+      onToTool: function(i){ i.n = Math.random(); Shiny.setInputValue(id + '_tool', i, {priority: 'event'}); }
+    });
+    return views[id];
+  }
+  Shiny.addCustomMessageHandler('sgv_load', function(m){ var v = get(m.id); if (v) v.openBytes(m.key, m.name, SeqIO.b64ToU8(m.b64), {local: !!m.local}); });
+  Shiny.addCustomMessageHandler('sgv_show', function(m){ var v = get(m.id); if (v) v.select(m.key); });
+  Shiny.addCustomMessageHandler('sgv_saved', function(m){ var v = get(m.id); if (v) { v.markSaved(m.key); v.notify('Saved.'); } });
+  Shiny.addCustomMessageHandler('sgv_close', function(m){ var v = get(m.id); if (v) [].concat(m.keys || []).forEach(function(k){ v.close(k); }); });
+})();")))
+
+# Opens and closes the Files drawer (buttons carry data-op-toggle / data-op-close = id of the root); R can close it too (op_drawer)
+.op_drawer_js <- tags$script(HTML("
+(function(){
+  if (window.__opDrawer) return; window.__opDrawer = true;
+  document.addEventListener('click', function(e){
+    var t = e.target.closest && e.target.closest('[data-op-toggle],[data-op-close]'); if (!t) return;
+    var root = document.getElementById(t.getAttribute('data-op-toggle') || t.getAttribute('data-op-close')); if (!root) return;
+    if (t.hasAttribute('data-op-toggle')) root.classList.toggle('op-open'); else root.classList.remove('op-open');
+  });
+  document.addEventListener('keydown', function(e){
+    if (e.key !== 'Escape') return;
+    [].forEach.call(document.querySelectorAll('.op-root.op-open'), function(r){ r.classList.remove('op-open'); });
+  });
+  (function reg(){
+    if (!(window.Shiny && Shiny.addCustomMessageHandler)) return setTimeout(reg, 60);
+    Shiny.addCustomMessageHandler('op_drawer', function(m){ var r = document.getElementById(m.id); if (r) r.classList.toggle('op-open', !!m.open); });
+  })();
+})();"))
+
 # Everything that can be shown is in the page from the start; the server only says which kind of file is open
 # (output$kind_out) and the panels are shown or hidden. That keeps the viewer and the editor alive between files.
 .op_main_ui <- function(ns) {
@@ -420,9 +480,10 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
     tags$thead(tags$tr(tags$th("Format"), tags$th("Extensions"), tags$th("What you see"))),
     tags$tbody(
       tags$tr(tags$td("AB1 chromatogram"), tags$td(".ab1 .abi"), tags$td("The chromatogram viewer of the Assembly tab; delete or change bases, then save")),
-      tags$tr(tags$td("FASTA / plain sequence"), tags$td(".fa .fasta .fas .fna .fsa .seq .txt"), tags$td("The alignment editor of the MSA tab: edit directly, rename, delete, then save")),
+      tags$tr(tags$td("FASTA / plain sequence"), tags$td(".fa .fasta .fas .fna .fsa .seq .txt"), tags$td("One DNA sequence: the sequence viewer (mark features and primers; saving them writes a GenBank file next to the FASTA). Two or more sequences, alignments and protein: the alignment editor (CLC-like; No wrap / Auto wrap; select bases, right-click > Set as primer, probe or feature)")),
       tags$tr(tags$td("FASTQ"), tags$td(".fastq .fq"), tags$td("The same editor, plus Phred quality")),
-      tags$tr(tags$td("GenBank"), tags$td(".gb .gbk .gbff"), tags$td("The same editor, plus record information and features")),
+      tags$tr(tags$td("GenBank"), tags$td(".gb .gbk .gbff"), tags$td("SnapGene-like viewer: circular / linear map, sequence, enzymes, features, primers, ORFs; editable; saves as GenBank, SnapGene or FASTA")),
+      tags$tr(tags$td("SnapGene"), tags$td(".dna .rna"), tags$td("The same viewer; Save writes a .dna or .rna file that SnapGene opens")),
       tags$tr(tags$td("Newick tree"), tags$td(".nwk .tre .tree .treefile"), tags$td("The tree drawn, with support values")),
       tags$tr(tags$td("Table"), tags$td(".csv .tsv"), tags$td("The table, searchable")),
       tags$tr(tags$td("Other text"), tags$td("any"), tags$td("The first 3000 lines"))))
@@ -431,14 +492,19 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
     actionButton(ns("save_as"), "Save as...", icon = icon("file-export")),
     actionButton(ns("undo"), "Undo", icon = icon("rotate-left")),
     actionButton(ns("to_msa"), "Send to the MSA tab", icon = icon("arrow-right")),
+    actionButton(ns("to_design"), "Send to Design", icon = icon("wand-magic-sparkles")),
+    actionButton(ns("to_snp"), "Send to SNP genotyping", icon = icon("scissors")),
     uiOutput(ns("dirty_note"), inline = TRUE))
   tagList(
     cp("none", .card("Open a file",
-                     p("Use ", tags$b("Open files..."), " on the left (you can choose many files at once, from any folder). ",
-                       "AB1 files open in the chromatogram viewer and FASTA / FASTQ / GenBank files in the alignment editor, ",
-                       "both editable. Nothing is written to disk until you press Save or Save as."),
+                     tags$button(type = "button", class = "btn btn-primary", `data-op-toggle` = ns("root"),
+                                 style = "margin-bottom:10px", icon("folder-open"), " Open files..."),
+                     p("Use the ", tags$b("folder button"), " on the left (you can choose many files at once, from any folder). ",
+                       "AB1 files open in the chromatogram viewer, FASTQ files in the alignment editor, and DNA FASTA, GenBank and SnapGene files in the sequence viewer ",
+                       "(map, sequence, enzymes, features, primers). All are editable. Nothing is written to disk until you press Save or Save as."),
                      formats_table)),
     cp("msg", uiOutput(ns("msg"))),
+    cp("seqview", div(id = ns("sv"), class = "sgv-host")),
     cp(c("ab1", "fasta", "fastq", "genbank", "tree", "table", "text"), bar),
     cp("ab1", tagList(
       tags$details(class = "op-trim", tags$summary("AB1 trimming (display only)"),
@@ -473,8 +539,9 @@ suppressPackageStartupMessages({ library(shiny); library(ggplot2) })
                                "Enter = find (again = next hit), Shift+Enter = previous hit, Esc = close.")),
           msaEditorUI(ns("ed"), empty_text = "Open a FASTA, FASTQ or GenBank file and it appears here.",
                       extra = sg_hint(paste("Click a base or drag to select; type a letter to change it; Delete / Space / Backspace as described in the editing tools;",
-                                            "double-click a name to rename it; right-click a name for more. Press Apply edits (Save and Save as do this for you),",
-                                            "then Save or Save as to write the file. Ctrl+F opens the find bar.")))),
+                                            "double-click a name to rename it; right-click a name for more. Your edits are applied by themselves a second after the last change, ",
+                                            "then Save or Save as writes the file. Ctrl+C copies the selected bases (FASTA for several sequences). ",
+                                            "Primers / probes / features you mark are kept while the program runs; right-click > Annotations (TSV) saves the list. Ctrl+F opens the find bar.")))),
         tabPanel("Sequences", value = "recs", br(),
           div(class = "op-bar",
               actionButton(ns("del_recs"), "Delete selected", icon = icon("trash")),
@@ -514,32 +581,88 @@ openUI <- function(id) {
     .op-hdr{font-family:Consolas,Menlo,monospace;font-size:12.5px;color:#1f3c5f;margin:6px 0;word-break:break-all}
     .op-bar{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center}
     .op-ed textarea{font-family:Consolas,Menlo,monospace;font-size:12.5px;white-space:pre}
+    /* the Files drawer: a small rail with one button; the panel opens over the page and the picture keeps the full width */
+    .op-root{position:relative;display:flex;gap:10px;align-items:flex-start}
+    .op-rail{flex:none;width:44px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:8px 0;background:#fff;
+             border:1px solid #e2e8f0;border-radius:14px;box-shadow:0 1px 2px rgba(15,23,42,.05),0 6px 18px rgba(15,23,42,.06);position:sticky;top:8px}
+    .op-rail-btn{width:34px;height:34px;border:0;border-radius:10px;background:transparent;color:#5b5fe0;font-size:16px;cursor:pointer;
+                 display:flex;align-items:center;justify-content:center;transition:background .12s}
+    .op-rail-btn:hover,.op-root.op-open .op-rail-btn{background:#eeeffd}
+    .op-main{flex:1;min-width:0}
+    .op-drawer{position:absolute;z-index:1600;left:54px;top:0;width:350px;max-width:92vw;max-height:calc(100vh - 170px);overflow:auto;
+               background:#f8fafc;border:1px solid #e2e8f0;border-radius:16px;box-shadow:0 24px 60px rgba(15,23,42,.28);padding:12px;
+               visibility:hidden;opacity:0;transform:translateX(-14px);transition:opacity .16s,transform .16s,visibility 0s .16s}
+    .op-root.op-open .op-drawer{visibility:visible;opacity:1;transform:none;transition:opacity .16s,transform .16s}
+    .op-drawer-head{display:flex;align-items:center;justify-content:space-between;font-weight:700;color:#1f3c5f;margin:0 2px 8px}
+    .op-x{border:0;background:transparent;font-size:20px;line-height:1;color:#64748b;cursor:pointer;border-radius:8px;padding:0 8px}
+    .op-x:hover{background:#e2e8f0}
+    .op-backdrop{display:none;position:absolute;z-index:1500;left:54px;right:0;top:0;bottom:-400px}
+    .op-root.op-open .op-backdrop{display:block}
+    .op-drawer .sidebar-sec{margin-bottom:10px}
+    /* file tabs above the viewer */
+    .op-strip{display:flex;gap:6px;overflow-x:auto;padding:0 2px 8px;margin-bottom:0}
+    .op-chip{display:flex;align-items:center;flex:none;max-width:260px;background:#fff;border:1px solid #e2e8f0;border-radius:11px;
+             box-shadow:0 1px 2px rgba(15,23,42,.04)}
+    .op-chip.on{border-color:#5b5fe0;background:#eeeffd;box-shadow:0 2px 8px rgba(91,95,224,.2)}
+    .op-chip-main{border:0;background:transparent;padding:6px 4px 6px 12px;font-weight:600;font-size:12.5px;color:#334155;cursor:pointer;
+                  max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .op-chip.on .op-chip-main{color:#3b3fc4}
+    .op-chip-x{border:0;background:transparent;color:#94a3b8;font-size:17px;line-height:1;padding:2px 9px 3px 4px;cursor:pointer;border-radius:8px}
+    .op-chip-x:hover{color:#dc2626}
+    .op-main .sgv{height:calc(100vh - 215px)}
   "))
-  div(class = "op-root", sidebarLayout(
-    sidebarPanel(
-      width = 3,
-      div(class = "sidebar-sec",
-        tags$details(open = NA, tags$summary("Open files"),
-          fileInput(ns("files"), "Choose one or more files (any format below)", multiple = TRUE,
-                    buttonLabel = "Open files...", placeholder = "no file chosen"),
-          if (.sv_local()) tagList(
-            textInput(ns("path"), "Or type the path of a file or a folder", "", placeholder = "C:/data/read.ab1"),
-            div(style = "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px",
-                actionButton(ns("path_add"), "Open path"),
-                if (.Platform$OS.type == "windows") tagList(actionButton(ns("browse_files"), "Browse files..."),
-                                                            actionButton(ns("browse_dir"), "Browse folder..."))),
-            checkboxInput(ns("path_rec"), "Include subfolders when a folder is opened", TRUE)),
-          div(style = "display:flex;gap:6px;flex-wrap:wrap",
-              actionButton(ns("rm"), "Close this file", icon = icon("xmark")),
-              actionButton(ns("clear"), "Close all"))))),
-    mainPanel(width = 9, css, .op_shim, uiOutput(ns("files_card")), .op_main_ui(ns))))
+  files_inputs <- div(class = "sidebar-sec",
+    actionButton(ns("new_file"), "New DNA or RNA file...", icon = icon("file-circle-plus"), class = "btn-primary btn-sm",
+                 style = "margin-bottom:8px;width:100%"),
+    tags$details(open = NA, tags$summary("Open files"),
+      fileInput(ns("files"), "Choose one or more files (any format below)", multiple = TRUE,
+                buttonLabel = "Open files...", placeholder = "no file chosen"),
+      if (.sv_local()) tagList(
+        textInput(ns("path"), "Or type the path of a file or a folder", "", placeholder = "C:/data/read.ab1"),
+        div(style = "display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px",
+            actionButton(ns("path_add"), "Open path"),
+            if (.Platform$OS.type == "windows") tagList(actionButton(ns("browse_files"), "Browse files..."),
+                                                        actionButton(ns("browse_dir"), "Browse folder..."))),
+        checkboxInput(ns("path_rec"), "Include subfolders when a folder is opened", TRUE)),
+      div(style = "display:flex;gap:6px;flex-wrap:wrap",
+          actionButton(ns("rm"), "Close this file", icon = icon("xmark")),
+          actionButton(ns("clear"), "Close all"))))
+  div(id = ns("root"), class = "op-root",
+    div(class = "op-rail",
+        tags$button(type = "button", class = "op-rail-btn", `data-op-toggle` = ns("root"),
+                    title = "Open files and the list of open files", icon("folder-open"))),
+    div(class = "op-backdrop", `data-op-close` = ns("root")),
+    div(class = "op-drawer",
+        div(class = "op-drawer-head", span("Files"),
+            tags$button(type = "button", class = "op-x", `data-op-close` = ns("root"), title = "Close this panel", HTML("&times;"))),
+        files_inputs, uiOutput(ns("files_card"))),
+    div(class = "op-main", css, .op_shim, .op_sv_head(), .op_drawer_js, uiOutput(ns("files_strip")), .op_main_ui(ns)))
 }
 
 # ------------------------------------------------------------------------------
 # Server
 # ------------------------------------------------------------------------------
 # msa_add: function(recs, source) that adds sequences to the MSA tab (msa$add); go: function(tab) that opens a tab.
-openServer <- function(id, msa_add = NULL, go = NULL) {
+# to_primer: function(recs, target, ...) that hands sequences to the Primer tab (primer$from_open); target = "design" or "snp"
+# More > New DNA or RNA file: a SnapGene-like page (left: sequence and options, right: map preview); uses the ids of openServer
+newFileUI <- function(id) {
+  ns <- NS(id)
+  fluidRow(
+    column(4, div(class = "card mb-3", div(class = "card-header fw-semibold", "New DNA or RNA file"), div(class = "card-body",
+      textAreaInput(ns("nfp_seq"), "Create a sequence (paste or type)", rows = 10, width = "100%",
+                    placeholder = "Paste DNA or RNA; FASTA header, numbers and spaces are removed"),
+      checkboxInput(ns("nfp_rc"), "Reverse complement", FALSE),
+      radioButtons(ns("nfp_mol"), "Molecule", c("DNA", "RNA"), inline = TRUE),
+      radioButtons(ns("nfp_topo"), "Topology", c("Linear" = "linear", "Circular" = "circular"), inline = TRUE),
+      textInput(ns("nfp_name"), "File name", "Untitled"),
+      div(style = "display:flex;gap:8px;justify-content:flex-end",
+          actionButton(ns("nfp_cancel"), "Cancel"), actionButton(ns("nfp_ok"), "Create", class = "btn-primary")),
+      helpText("Create opens the sequence in Open and view files, where you can add features and primers, edit it, ",
+               "send it to Primer design, MSA or In silico PCR, and Save as GenBank / FASTA.")))),
+    column(8, plotOutput(ns("nfp_map"), height = "420px")))
+}
+
+openServer <- function(id, msa_add = NULL, go = NULL, to_primer = NULL) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
     rv <- reactiveValues(files = data.frame(key = character(), name = character(), path = character(), type = character(),
@@ -551,6 +674,13 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
     up_dir <- file.path(tempdir(), paste0("sangerly_open_", paste(sample(c(letters, 0:9), 8, TRUE), collapse = "")))
     dir.create(up_dir, showWarnings = FALSE, recursive = TRUE)
     up_n <- 0L
+
+    # ---- SnapGene-like viewer (GenBank, .dna, .rna): the browser holds the open records, R sends the bytes once ---------
+    sv_sent <- new.env(parent = emptyenv())
+    sv_forget <- function(key) {
+      if (exists(key, envir = sv_sent, inherits = FALSE)) rm(list = key, envir = sv_sent)
+      session$sendCustomMessage("sgv_close", list(id = ns("sv"), keys = list(key)))
+    }
 
     # ---- adding and removing files ---------------------------------------------------------------------
     add_items <- function(name, path, size, key, where) {
@@ -567,10 +697,66 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       first <- nrow(rv$files) + 1L
       rv$files <- rbind(rv$files, nd)
       rv$sel <- first
+      session$sendCustomMessage("op_drawer", list(id = ns("root"), open = FALSE))   # the picture gets the whole width
       showNotification(sprintf("%d file(s) opened%s.", nrow(nd),
                                if (sum(!keep)) sprintf(", %d already open (skipped)", sum(!keep)) else ""),
                        type = "message", duration = 4)
     }
+    # ---- New DNA or RNA file: paste a sequence, it opens as a GenBank record (features and primers can be added, then Save as)
+    observeEvent(input$new_file, {
+      if (is.function(go)) return(go("newfile"))
+      showModal(modalDialog(title = "New DNA or RNA file", size = "m", easyClose = TRUE,
+        textAreaInput(ns("nf_seq"), "Sequence (paste or type; FASTA header, numbers and spaces are removed)", rows = 8, width = "100%"),
+        checkboxInput(ns("nf_rc"), "Reverse complement", FALSE),
+        fluidRow(column(6, radioButtons(ns("nf_mol"), "Molecule", c("DNA", "RNA"), inline = TRUE)),
+                 column(6, radioButtons(ns("nf_topo"), "Topology", c("Linear" = "linear", "Circular" = "circular"), inline = TRUE))),
+        textInput(ns("nf_name"), "File name", "Untitled"),
+        footer = tagList(modalButton("Cancel"), actionButton(ns("nf_ok"), "Create", class = "btn-primary"))))
+    })
+    new_file <- function(txt, rc, mol, topo, name) {
+      txt <- gsub("(^|\n)>[^\n]*", "", .nz(txt, "")); sq <- toupper(gsub("[^A-Za-z]", "", txt))
+      if (!nchar(sq)) { showNotification("Paste a sequence first.", type = "warning"); return(FALSE) }
+      bad <- gsub("[ACGTURYSWKMBDHVN]", "", sq)
+      if (nchar(bad)) { showNotification(sprintf("Letters that are not DNA / RNA bases were found: %s", substr(bad, 1, 20)), type = "error"); return(FALSE) }
+      rna <- identical(mol, "RNA"); sq <- gsub("U", "T", sq)
+      if (isTRUE(rc)) { m <- c(A="T",C="G",G="C",T="A",R="Y",Y="R",S="S",W="W",K="M",M="K",B="V",V="B",D="H",H="D",N="N")
+        sq <- paste(rev(m[strsplit(sq, "")[[1]]]), collapse = "") }
+      nm <- gsub("[^A-Za-z0-9_.-]", "_", trimws(.nz(name, "Untitled"))); nm <- sub("\\.(gb|gbk|dna|rna)$", "", nm, ignore.case = TRUE)
+      if (!nzchar(nm)) nm <- "Untitled"
+      L <- nchar(sq); body <- tolower(if (rna) gsub("T", "U", sq) else sq)
+      ori <- vapply(seq(1L, L, by = 60L), function(a) { e <- min(L, a + 59L); st <- seq(a, e, 10L)
+        sprintf("%9d %s", a, paste(substring(body, st, pmin(st + 9L, e)), collapse = " ")) }, "")
+      gb <- c(sprintf("LOCUS       %-16s %11d bp    %-6s  %-8s     %s", substr(nm, 1, 16), L, if (rna) "RNA" else "DNA",
+                      .nz(topo, "linear"), toupper(format(Sys.Date(), "%d-%b-%Y"))),
+              sprintf("DEFINITION  %s.", nm), "FEATURES             Location/Qualifiers",
+              sprintf("     source          1..%d", L), sprintf("                     /mol_type=\"%s\"", if (rna) "mRNA" else "other DNA"),
+              "ORIGIN", ori, "//")
+      up_n <<- up_n + 1L
+      dest <- file.path(up_dir, sprintf("%05d_%s.gb", up_n, nm)); writeLines(gb, dest)
+      add_items(paste0(nm, ".gb"), dest, file.size(dest), paste0("new|", up_n, "|", nm), "(uploaded)")
+      TRUE
+    }
+    observeEvent(input$nf_ok, if (new_file(input$nf_seq, input$nf_rc, input$nf_mol, input$nf_topo, input$nf_name)) removeModal())
+    # page More > New DNA or RNA file (inputs nfp_*)
+    observeEvent(input$nfp_ok, if (new_file(input$nfp_seq, input$nfp_rc, input$nfp_mol, input$nfp_topo, input$nfp_name)) {
+      updateTextAreaInput(session, "nfp_seq", value = ""); if (is.function(go)) go("open") })
+    observeEvent(input$nfp_cancel, { updateTextAreaInput(session, "nfp_seq", value = ""); if (is.function(go)) go("home") })
+    output$nfp_map <- renderPlot({
+      sq <- gsub("[^ACGTUNRYSWKMBDHV]", "", toupper(gsub("(^|\n)>[^\n]*", "", .nz(input$nfp_seq, "")))); L <- nchar(sq)
+      op <- par(mar = c(3, 1, 3, 1)); on.exit(par(op))
+      plot(NA, xlim = c(0, max(L, 100)), ylim = c(-1, 1), axes = FALSE, xlab = "", ylab = "")
+      nm <- .nz(input$nfp_name, "Untitled"); if (!nzchar(nm)) nm <- "Untitled"
+      if (!L) return(invisible(text(50, 0, "Paste a sequence on the left", col = "grey50")))
+      if (identical(input$nfp_topo, "circular")) {
+        th <- seq(0, 2 * pi, length.out = 200); lines(L / 2 + L * 0.3 * cos(th), 0.75 * sin(th), lwd = 3)
+        text(L / 2, 0, sprintf("%s\n%s bp", nm, format(L, big.mark = ",")), font = 2)
+      } else {
+        segments(0, 0.02, L, 0.02, lwd = 3); segments(0, -0.02, L, -0.02, lwd = 3)
+        at <- pretty(c(0, L)); at <- at[at > 0 & at < L]; segments(at, -0.02, at, -0.08); text(at, -0.15, at, cex = 0.8)
+        text(0, 0.15, "Start (0)", adj = 0, font = 3); text(L, 0.15, sprintf("End (%d)", L), adj = 1, font = 3)
+        text(L / 2, -0.55, sprintf("%s\n%s bp", nm, format(L, big.mark = ",")), font = 2)
+      }
+    })
     observeEvent(input$files, {
       u <- input$files; req(nrow(u) > 0)
       dest <- character(nrow(u))
@@ -622,11 +808,13 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
     drop_current <- function() {
       i <- rv$sel; if (is.na(i) || i > nrow(rv$files)) return()
       key <- rv$files$key[i]
+      sv_forget(key)
       for (e in list(cache, hist)) if (exists(key, envir = e, inherits = FALSE)) rm(list = key, envir = e)
       rv$files <- rv$files[-i, , drop = FALSE]
       rv$sel <- if (nrow(rv$files)) min(i, nrow(rv$files)) else NA_integer_
     }
     drop_all <- function() {
+      for (k in rv$files$key) sv_forget(k)
       rv$files <- rv$files[0, , drop = FALSE]; rv$sel <- NA_integer_
       rm(list = ls(cache, all.names = TRUE), envir = cache); rm(list = ls(hist, all.names = TRUE), envir = hist)
     }
@@ -637,14 +825,42 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       else drop_all()
     })
     observeEvent(input$clear_force, { removeModal(); drop_all() })
-    observeEvent(input$rm, {
+    close_current <- function() {
       i <- rv$sel; if (is.na(i) || i > nrow(rv$files)) return()
       if (isTRUE(rv$files$dirty[i])) confirm("Unsaved changes", "This file has changes that are not saved. Close it anyway?", "rm_force", "Close without saving")
       else drop_current()
+    }
+    observeEvent(input$rm, close_current())
+    observeEvent(input$chip_close, {                 # the x of a file tab above the viewer
+      i <- suppressWarnings(as.integer(input$chip_close))
+      if (is.na(i) || i < 1L || i > nrow(rv$files)) return()
+      rv$sel <- i; close_current()
+    })
+    observeEvent(input$pick_file, {                  # a file tab above the viewer
+      i <- suppressWarnings(as.integer(input$pick_file))
+      if (is.na(i) || i < 1L || i > nrow(rv$files)) return()
+      rv$sel <- i
+      tryCatch(DT::selectRows(DT::dataTableProxy("files_tbl"), i), error = function(e) NULL)
     })
     observeEvent(input$rm_force, { removeModal(); drop_current() })
 
     # ---- the list of open files ------------------------------------------------------------------------
+    # a thin strip of file tabs above the viewer (like the tabs of SnapGene); the full list is in the Files drawer
+    output$files_strip <- renderUI({
+      f <- rv$files; req(nrow(f) > 0)
+      sel <- rv$sel
+      chips <- lapply(seq_len(nrow(f)), function(i) {
+        on <- !is.na(sel) && i == sel
+        div(class = paste("op-chip", if (on) "on" else ""), title = paste0(f$name[i], "  (", .op_label(f$type[i]), ")"),
+            tags$button(type = "button", class = "op-chip-main",
+                        onclick = sprintf("Shiny.setInputValue('%s', %d, {priority: 'event'});", ns("pick_file"), i),
+                        span(class = "op-chip-name", paste0(f$name[i], if (isTRUE(f$dirty[i])) "  *" else ""))),
+            tags$button(type = "button", class = "op-chip-x", title = "Close this file",
+                        onclick = sprintf("Shiny.setInputValue('%s', %d, {priority: 'event'});", ns("chip_close"), i),
+                        HTML("&times;")))
+      })
+      div(class = "op-strip", chips)
+    })
     output$files_card <- renderUI({
       req(nrow(rv$files) > 0)
       .card("Opened files",
@@ -685,7 +901,7 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       list(row = row, type = row$type, data = get(row$key, envir = cache, inherits = FALSE))
     })
     observe({
-      k <- tryCatch({ x <- cur(); if (!isTRUE(x$data$ok)) "msg" else .op_kind(x$type) }, error = function(e) "none")
+      k <- tryCatch({ x <- cur(); if (!isTRUE(x$data$ok)) "msg" else .op_kind(x$type, x$data) }, error = function(e) "none")
       if (!identical(k, isolate(kind()))) kind(k)
     })
     # ===== editing =========================================================================================
@@ -1017,11 +1233,14 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
     # ---- the AliView-like editor for sequence files -------------------------------------------------------
     cur_key <- reactive({ i <- rv$sel; f <- rv$files; if (is.na(i) || i > nrow(f)) NA_character_ else f$key[i] })
     skip_push <- FALSE
+    ann_store <- new.env(parent = emptyenv())          # primers / probes / features set in the editor, per open file (kept while the program runs)
+    ann_for <- function(key) { a <- if (is.character(key) && !is.na(key) && exists(key, envir = ann_store, inherits = FALSE)) get(key, envir = ann_store) else list(); unname(a) }
     push_ed <- function() {
       d <- tryCatch(cur()$data, error = function(e) NULL); req(d, isTRUE(d$ok), !is.null(d$recs))
       r <- d$recs; L <- nchar(r$seq); mx <- max(L)
       session$sendCustomMessage("msaed_load", list(id = ns("ed"), names = unname(r$id),
-                                                   seqs = unname(paste0(r$seq, strrep("-", mx - L))), keep = NULL))
+                                                   seqs = unname(paste0(r$seq, strrep("-", mx - L))), keep = NULL,
+                                                   anns = ann_for(cur_key())))
     }
     observe({
       k <- kind(); cur_key(); rv$sver; rv$rel
@@ -1041,6 +1260,13 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
         sq <- vapply(strsplit(sq, ""), function(z) paste(z[keep], collapse = ""), "")
       if (!isTRUE(x$data$aligned)) sq <- sub("-+$", "", sq)         # padding added only to show unequal lengths
       if (any(!nzchar(sq))) { showNotification("A sequence became empty; delete that row in the editor instead.", type = "error"); return() }
+      anns <- if (length(s$anns)) unname(s$anns) else list()          # the marks follow the columns that are kept
+      if (length(anns) && length(keep) && !all(keep)) anns <- .msa_map_anns(anns, keep)
+      ak <- cur_key(); if (is.character(ak) && !is.na(ak)) assign(ak, anns, envir = ann_store)
+      if (identical(unname(nm), unname(x$data$recs$id)) && identical(unname(sq), unname(x$data$recs$seq))) {
+        if (!isTRUE(s$auto)) showNotification("Edits applied (only the primer / probe marks changed; the sequences are as in the file).", type = "message", duration = 6)
+        return()
+      }
       skip_push <<- TRUE
       ok <- mutate(function(d) {
         r <- d$recs; m <- match(nm, r$id)
@@ -1059,7 +1285,7 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
         nd <- tryCatch(cur()$data, error = function(e) NULL)
         if (!is.null(nd) && any(!is.na(x$data$recs$qual)) && any(is.na(nd$recs$qual)))
           showNotification("Quality values were dropped for sequences whose bases were added or removed.", type = "warning")
-        showNotification("Edits applied. Press Save or Save as to write the file.", type = "message", duration = 6)
+        if (!isTRUE(s$auto)) showNotification("Edits applied. Press Save or Save as to write the file.", type = "message", duration = 6)
       }
     })
 
@@ -1293,6 +1519,75 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       DT::datatable(f, rownames = FALSE, selection = "none", options = list(pageLength = 15, scrollX = TRUE, dom = "ftp"))
     })
 
+    # ---- the viewer: show the file that is selected -------------------------------------------------------
+    observe({
+      k <- kind(); cur_key()
+      if (!identical(k, "seqview")) return()
+      isolate({
+        x <- tryCatch(cur(), error = function(e) NULL); req(x)
+        key <- x$row$key
+        if (exists(key, envir = sv_sent, inherits = FALSE)) {
+          session$sendCustomMessage("sgv_show", list(id = ns("sv"), key = key))
+        } else {
+          bytes <- tryCatch(readBin(x$row$path, "raw", file.size(x$row$path)), error = function(e) NULL)
+          if (is.null(bytes)) { showNotification("Could not read the file.", type = "error"); return() }
+          assign(key, TRUE, envir = sv_sent)
+          session$sendCustomMessage("sgv_load", list(id = ns("sv"), key = key, name = x$row$name, local = is_local(x$row),
+                                                     b64 = jsonlite::base64_enc(bytes)))
+        }
+      })
+    })
+    observeEvent(input$sv_dirty, {
+      m <- input$sv_dirty; i <- match(m$key, rv$files$key)
+      if (!is.na(i)) rv$files$dirty[i] <- isTRUE(m$dirty)
+    })
+    observeEvent(input$sv_save, {
+      m <- input$sv_save; i <- match(m$key, rv$files$key); req(!is.na(i))
+      f <- rv$files[i, ]
+      if (!is_local(f)) { showNotification("This file came through the browser upload; use Save as to download it.", type = "warning"); return() }
+      bytes <- tryCatch(jsonlite::base64_dec(m$b64), error = function(e) NULL)
+      if (is.null(bytes) || !length(bytes)) { showNotification("Nothing to save.", type = "error"); return() }
+      if (identical(as.character(m$mode), "convert")) {
+        # a FASTA file cannot hold features or primers: they are written to a GenBank file next to it, which is then opened
+        ext <- tolower(tools::file_ext(as.character(m$name))); if (!nzchar(ext)) ext <- "gb"
+        stem <- tools::file_path_sans_ext(f$path)
+        newp <- paste0(stem, ".", ext)
+        if (file.exists(newp)) newp <- paste0(stem, "_annotated.", ext)
+        ok <- tryCatch({ writeBin(bytes, newp); TRUE }, error = function(e) FALSE, warning = function(w) FALSE)
+        if (!isTRUE(ok)) { showNotification("Could not write the GenBank file (is the folder read-only?).", type = "error", duration = 10); return() }
+        old_key <- f$key
+        add_paths(newp)                                           # opens and selects the new file
+        newkey <- if (!is.na(rv$sel) && rv$sel <= nrow(rv$files)) rv$files$key[rv$sel] else NA_character_
+        j <- match(old_key, rv$files$key)
+        if (!is.na(j) && !identical(old_key, newkey)) {
+          sv_forget(old_key)
+          for (e in list(cache, hist)) if (exists(old_key, envir = e, inherits = FALSE)) rm(list = old_key, envir = e)
+          rv$files <- rv$files[-j, , drop = FALSE]
+          rv$sel <- match(newkey, rv$files$key)
+        }
+        showNotification(sprintf("A FASTA file cannot keep features or primers, so they were saved in %s (the FASTA file is unchanged).", basename(newp)),
+                         type = "message", duration = 12)
+        return()
+      }
+      tmp <- tempfile(); on.exit(unlink(tmp))
+      ok <- tryCatch({ writeBin(bytes, tmp); file.copy(f$path, paste0(f$path, ".bak"), overwrite = TRUE)
+                       file.copy(tmp, f$path, overwrite = TRUE) }, error = function(e) FALSE, warning = function(w) FALSE)
+      if (!isTRUE(ok)) { showNotification("Could not write the file (is it open in another program, or read-only?).", type = "error", duration = 10); return() }
+      if (exists(f$key, envir = cache, inherits = FALSE)) rm(list = f$key, envir = cache)
+      rv$files$dirty[i] <- FALSE; rv$files$size[i] <- file.size(f$path)
+      session$sendCustomMessage("sgv_saved", list(id = ns("sv"), key = f$key))
+    })
+    observeEvent(input$sv_msa, {
+      if (!is.function(msa_add)) { showNotification("The MSA tab is not connected.", type = "warning"); return() }
+      m <- input$sv_msa
+      r <- data.frame(id = as.character(unlist(m$names)), seq = gsub("[^A-Za-z]", "", toupper(as.character(unlist(m$seqs)))), stringsAsFactors = FALSE)
+      r <- r[nzchar(r$seq), , drop = FALSE]
+      if (!nrow(r)) { showNotification("There is no sequence to send.", type = "warning"); return() }
+      msa_add(r, "Open")
+      showNotification(sprintf("%d sequence(s) sent to the MSA tab. Press Align there.", nrow(r)), type = "message", duration = 8)
+      if (is.function(go)) go("msa")
+    })
+
     # send what is open to the MSA tab
     observeEvent(input$to_msa, {
       if (!is.function(msa_add)) { showNotification("The MSA tab is not connected.", type = "warning"); return() }
@@ -1309,6 +1604,54 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       showNotification(sprintf("%d sequence(s) sent to the MSA tab. Press Align there.", n), type = "message", duration = 8)
       if (is.function(go)) go("msa")
     })
+
+    # send what is open to the Primer tab: the Design tab (template of a PCR / sequencing design) or SNP genotyping (CAPS / dCAPS).
+    # .dna / .rna / GenBank files are read by the viewer in the browser, so the sequence comes from the viewer (input$sv_tool);
+    # AB1 and FASTA / FASTQ files are read here.
+    send_primer <- function(r, target, cur = 1L, sel = c(0L, 0L), ann = NULL) {
+      if (!is.function(to_primer)) { showNotification("The Primer tab is not connected.", type = "warning"); return() }
+      r <- r[nzchar(r$seq), , drop = FALSE]
+      if (!nrow(r)) { showNotification("There is no nucleotide sequence to send.", type = "warning"); return() }
+      if (nrow(r) > 200L) { r <- r[1:200, , drop = FALSE]; cur <- min(cur, 200L); showNotification("Only the first 200 sequences were sent.", type = "warning") }
+      to_primer(r, target, cur = cur, sel = sel, ann = ann)
+      showNotification(sprintf("%d sequence(s) sent to %s.", nrow(r), if (identical(target, "snp")) "SNP genotyping (RFLP / CAPS / dCAPS)" else "the Design tab"),
+                       type = "message", duration = 6)
+      if (is.function(go)) go("primer")
+    }
+    # features and primers of the record on screen (edited in the viewer) -> data frames for the Primer tab
+    ann_from_js <- function(a) {
+      if (is.null(a)) return(NULL)
+      g <- function(l, k, d = "") { v <- l[[k]]; if (is.null(v) || !length(v)) d else v[[1]] }
+      st <- function(x) c("-1" = "-", "0" = ".", "1" = "+")[as.character(as.integer(x))]
+      fe <- lapply(a$features, function(x) data.frame(Name = as.character(g(x, "name")), Type = as.character(g(x, "type", "misc_feature")), Start = as.integer(g(x, "a", 0)),
+                                                       End = as.integer(g(x, "b", 0)), Strand = unname(st(g(x, "s", 0))), stringsAsFactors = FALSE))
+      pq <- Filter(function(x) as.integer(g(x, "a", 0)) > 0L, a$primers)
+      pr <- lapply(pq, function(x) data.frame(Name = as.character(g(x, "name")), Seq = toupper(gsub("[^A-Za-z]", "", as.character(g(x, "seq")))), Start = as.integer(g(x, "a", 0)),
+                                               End = as.integer(g(x, "b", 0)), Strand = unname(st(g(x, "s", 1))), Probe = isTRUE(g(x, "probe", FALSE)), stringsAsFactors = FALSE))
+      pr <- if (length(pr)) do.call(rbind, pr) else NULL
+      if (!is.null(pr) && any(pr$Probe)) {                   # probes are features of type "probe"; primers keep their sequence
+        fe <- c(fe, lapply(which(pr$Probe), function(i) data.frame(Name = pr$Name[i], Type = "probe", Start = pr$Start[i], End = pr$End[i], Strand = pr$Strand[i], stringsAsFactors = FALSE)))
+        pr <- pr[!pr$Probe, , drop = FALSE]
+      }
+      list(features = if (length(fe)) do.call(rbind, fe) else .pr_empty_feat(), primers = if (!is.null(pr) && nrow(pr)) pr[, c("Name", "Seq", "Start", "End", "Strand")] else .pr_empty_prim())
+    }
+    observeEvent(input$sv_tool, {
+      m <- input$sv_tool
+      r <- data.frame(id = as.character(unlist(m$names)), seq = gsub("U", "T", gsub("[^A-Za-z]", "", toupper(as.character(unlist(m$seqs))))), stringsAsFactors = FALSE)
+      send_primer(r, if (identical(m$target, "snp")) "snp" else "design", cur = as.integer(.nz(m$cur, 0)) + 1L,
+                  sel = c(as.integer(.nz(m$sel_a, 0)), as.integer(.nz(m$sel_b, 0))), ann = ann_from_js(m$ann))
+    })
+    cur_nuc <- function() {
+      x <- tryCatch(cur(), error = function(e) NULL); req(x)
+      if (x$type == "ab1") return(data.frame(id = tools::file_path_sans_ext(x$row$name), seq = ab1_seq()$seq, stringsAsFactors = FALSE))
+      if (x$type %in% seq_types) {
+        k <- x$data$stats$Type == "nucleotide"
+        return(data.frame(id = x$data$recs$id[k], seq = gsub("U", "T", gsub("[-.]", "", toupper(x$data$recs$seq[k]))), stringsAsFactors = FALSE))
+      }
+      NULL
+    }
+    observeEvent(input$to_design, { r <- cur_nuc(); if (is.null(r)) showNotification("There is no nucleotide sequence to send.", type = "warning") else send_primer(r, "design") })
+    observeEvent(input$to_snp, { r <- cur_nuc(); if (is.null(r)) showNotification("There is no nucleotide sequence to send.", type = "warning") else send_primer(r, "snp") })
 
     # ===== Newick tree =========================================================================================
     tree_obj <- reactive({ x <- cur(); req(x$type == "newick", isTRUE(x$data$ok)); x$data })
@@ -1374,6 +1717,6 @@ openServer <- function(id, msa_add = NULL, go = NULL) {
       }
       out
     })
-    list(aln = alns)
+    list(aln = alns, files = reactive(rv$files))
   })
 }

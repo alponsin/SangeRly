@@ -7,13 +7,13 @@ from pathlib import Path
 
 import json
 
-from PySide6.QtCore import QEvent, QSettings, Qt, QUrl
-from PySide6.QtGui import QAction, QCursor, QDesktopServices, QKeySequence
+from PySide6.QtCore import QEvent, QSettings, QTimer, Qt, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QCursor, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (QApplication, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu,
                                QDialog, QMessageBox, QPushButton, QSplitter, QStackedWidget, QStyle, QStatusBar, QTabBar, QTextEdit, QToolButton,
                                QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from . import APP_NAME, __version__, theme
+from . import APP_NAME, __version__, qt_i18n, theme
 from .navarea import NavArea
 from .assembly_dialog import AssemblyDialog, expand_paths
 from .dialogs import MSA_METHODS, TREE_METHODS, MsaDialog, TreeDialog, TrimDialog, clean
@@ -24,7 +24,7 @@ from .settings_dialog import SettingsDialog
 from .webhost import Workspace
 from .widgets import DockTitle, RibbonButton
 
-NEED_JS = 16          # www/sangerly_embed.js of the R folder must be at least this version (sgQt.status().ver)
+NEED_JS = 17          # www/sangerly_embed.js of the R folder must be at least this version (sgQt.status().ver)
 
 
 class MainWindow(QMainWindow):
@@ -65,6 +65,8 @@ class MainWindow(QMainWindow):
         if g:
             self.restoreGeometry(g)
         QApplication.instance().installEventFilter(self)       # .ab1 files dropped on the web page are caught here
+        self.lang = str(self.cfg.value("ui/lang", "en"))
+        QTimer.singleShot(0, lambda: qt_i18n.set_lang(self.lang))     # texts of the window in the chosen language
 
     # ---- helpers -------------------------------------------------------------------------------------------------------------
     def logo_path(self, m):
@@ -221,7 +223,7 @@ class MainWindow(QMainWindow):
             steps.append(b)
         group("WORKFLOW", steps)
         sep()
-        more = btn(theme.icon("folder", 38, "#334155"), "MORE", "Open and view files, project and report, GenBank export, tutorial, help", None)
+        more = btn(theme.icon("folder", 38, "#334155"), "MORE", "Open and view files, new file, project and report, GenBank export, fusion gene annotation, in silico PCR, tutorial, external programs, help", None)
         menu = QMenu(more)
         for key, title, tip in EXTRAS:
             a = QAction(title, self)
@@ -365,9 +367,14 @@ class MainWindow(QMainWindow):
             for text, code in TREE_METHODS:
                 sub.addAction(self._act(text + "…", lambda _=False, c=code: self.open_tree_dialog(c)))
         menu.addSeparator()
+        groups = {}
         for e in SECTIONS.get(mod.key, []):
             if e == "-":
                 menu.addSeparator()
+            elif isinstance(e[1], (list, tuple)) and len(e[1]) > 1 and e[1][0] == "SNP / genotyping":
+                if "snp" not in groups:
+                    groups["snp"] = menu.addMenu(e[1][0])
+                groups["snp"].addAction(self._act(e[0], lambda _=False, k=mod.key, sub=e[1]: self.open_module(k, sub)))
             else:
                 menu.addAction(self._act(e[0], lambda _=False, k=mod.key, sub=e[1]: self.open_module(k, sub)))
 
@@ -406,16 +413,6 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(self._act("Exit", self.close))
 
-        m = mb.addMenu("&Actions")
-        m.addAction(self._act("Sanger assembly…", lambda: self.open_assembly(), "assembly"))
-        m.addSeparator()
-        m.addAction(self._act("BLAST the consensus", lambda: self.open_module("blast")))
-        m.addAction(self._act("Align sequences…", lambda: self.open_msa_dialog("ClustalOmega")))
-        m.addAction(self._act("Construct a Neighbor-Joining tree…", lambda: self.open_tree_dialog("nj")))
-        m.addAction(self._act("Construct a Maximum-Likelihood tree (IQ-TREE)…", lambda: self.open_tree_dialog("ml")))
-        m.addAction(self._act("Find the best substitution model (ModelFinder)…", lambda: self.open_tree_dialog("mf")))
-        m.addAction(self._act("Design primers", lambda: self.open_module("primer", "design")))
-
         m = mb.addMenu("&Tools")
         for mod in MODULES:
             sub = m.addMenu(self._step_icon(mod, 20), mod.title)
@@ -427,6 +424,17 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Settings")
         m.addAction(self._act("Application settings…", self.settings_dialog, "gear"))
         m.addAction(self._act("Restart the tools", self.restart_tools))
+        m.addSeparator()
+        sub = m.addMenu("Language")
+        self.lang_group = QActionGroup(self)
+        self.lang_group.setExclusive(True)
+        for code, name in qt_i18n.LANGS.items():
+            a = QAction(name, self)
+            a.setCheckable(True)
+            a.setChecked(code == str(self.cfg.value("ui/lang", "en")))
+            a.triggered.connect(lambda _=False, c=code: self.set_language(c))
+            self.lang_group.addAction(a)
+            sub.addAction(a)
 
         m = mb.addMenu("&Window")
         m.addAction(self._act("Start page", self.show_start))
@@ -498,6 +506,8 @@ class MainWindow(QMainWindow):
             self.open_assembly()
         elif cmd == "assembly-ref":
             self.open_assembly(mode="reference")
+        elif cmd.startswith("open:") and cmd[5:] in TAB_TITLES:       # e.g. Assembly > Send to Fusion annotation
+            self.open_module(cmd[5:])
 
     def _patch_problem(self, msg):
         self._pill("error", "R code needs the Qt patch", msg)
@@ -525,6 +535,8 @@ class MainWindow(QMainWindow):
             b.set_done(k in done)
         if "msa" in st:
             self.msa_state = st.get("msa")
+        if st.get("ready") and st.get("lang") and st.get("lang") != self.lang:      # the page was reloaded: it forgot the language
+            self._sync_web_lang()
         ver = st.get("ver")
         if st.get("ready") and (ver or 0) < NEED_JS and not self._ver_warned:
             self._ver_warned = True
@@ -553,7 +565,18 @@ class MainWindow(QMainWindow):
         self.cfg.setValue("view/classic", bool(on))
         self.work.js(f"window.sgQt && sgQt.classic && sgQt.classic({'true' if on else 'false'});")
 
+    def set_language(self, code):
+        """Settings > Language: the window, its dialogs and the tools in the web view."""
+        self.lang = code if code in qt_i18n.LANGS else "en"
+        self.cfg.setValue("ui/lang", self.lang)
+        qt_i18n.set_lang(self.lang)
+        self._sync_web_lang()
+
+    def _sync_web_lang(self):
+        self.work.js(f"window.sgQt && sgQt.setLang && sgQt.setLang('{self.lang}');")
+
     def _page_connected(self):
+        self._sync_web_lang()
         self.work.js(f"window.sgQt && sgQt.classic && sgQt.classic({'true' if self.act_classic.isChecked() else 'false'});")
         self.work.js(f"window.sgQt && sgQt.showTabs && sgQt.showTabs({'true' if self.act_tabs.isChecked() else 'false'});")
 

@@ -83,10 +83,12 @@
 # are left out. With keep_ins the 2-pass "insertion strategy" is used: the insertions found in pass 1 are put into an augmented
 # reference (leaf words of a trie per position, as in ViralMSA) and everything is mapped again to the augmented reference.
 
-# minimap2 has no Windows build. Where it is found:
-#   - a path typed by the user (type  wsl  to force WSL), else a copy inside the app folder, else the PATH (Linux, macOS);
-#   - on Windows: minimap2 installed inside WSL (Windows Subsystem for Linux). It is then called as  wsl -e minimap2 ...  and the
-#     result is "WSL:minimap2".
+# Where minimap2 is found:
+#   - the path typed by the user (minimap2.exe on Windows, or the folder that holds it; type  wsl  to force WSL), else a copy inside
+#     the app folder, else the PATH (Linux, macOS);
+#   - on Windows, as a last resort: minimap2 installed inside WSL (Windows Subsystem for Linux), called as  wsl -e minimap2 ...
+#     and shown as "WSL:minimap2".
+# A Windows minimap2.exe needs the DLLs that come with it (libwinpthread-1.dll, zlib1.dll) in the same folder.
 .mm2_state <- new.env(parent = emptyenv())
 
 .mm2_wsl_path <- function() {      # path of minimap2 inside WSL, or "" (re-checked at most every 30 s: starting WSL takes a moment)
@@ -105,8 +107,39 @@
 # Generic finder for the external programs (trimAl, minimap2, IQ-TREE): looks in the app folder, its parent, the folder named in
 # the environment variable SANGERLY_TOOLS and (when running from the source tree) dist/Sangerly/app; in the folder itself, in the
 # sub-folders whose name starts with `dirpat` (any version, searched recursively) and in "bin". Returns "" when nothing is found.
+# Desktop (the researcher's own computer) or the web server? Programs can only be added on the desktop.
+.sg_is_desktop <- function() nzchar(Sys.getenv("SANGERLY_DESKTOP")) || interactive()
+
+# Folder where the programs chosen in the app are kept (one sub-folder per program), so they are still there next time.
+.sg_tools_home <- function() {
+  d <- tryCatch(file.path(tools::R_user_dir("sangerly", "data"), "tools"), error = function(e) file.path(tempdir(), "sangerly_tools"))
+  if (!dir.exists(d)) try(dir.create(d, recursive = TRUE, showWarnings = FALSE), silent = TRUE)
+  if (!dir.exists(d)) { d <- file.path(tempdir(), "sangerly_tools"); dir.create(d, recursive = TRUE, showWarnings = FALSE) }
+  normalizePath(d, winslash = "/")
+}
+
+# The file box for a program: the researcher picks the program (and the files that come with it, such as .dll files) in a folder,
+# or drags them onto the box. `up` is input$<id>; the files are copied into the app's tools folder.
+.sg_tool_file_input <- function(inputId, label)
+  shiny::fileInput(inputId, label, multiple = TRUE, buttonLabel = "Browse...", placeholder = "or drop the program file here")
+
+.sg_tool_install <- function(tool, up, exe_pat) {
+  if (is.null(up) || !nrow(up)) stop("No file was chosen.")
+  dest <- file.path(.sg_tools_home(), tool); dir.create(dest, recursive = TRUE, showWarnings = FALSE)
+  for (i in seq_len(nrow(up))) {
+    nm <- basename(gsub("\\\\", "/", up$name[i]))
+    if (!file.copy(up$datapath[i], file.path(dest, nm), overwrite = TRUE)) stop("Could not copy '", nm, "' into ", dest, ".")
+  }
+  try(Sys.chmod(list.files(dest, full.names = TRUE), "755"), silent = TRUE)
+  f <- list.files(dest, pattern = exe_pat, full.names = TRUE, ignore.case = TRUE); f <- f[!dir.exists(f)]
+  if (!length(f)) stop("None of the chosen files is the ", tool, " program (its name should look like ", sub("^\\^", "", sub("\\$$", "", gsub("\\\\", "", exe_pat))), ").")
+  exe <- normalizePath(sort(f, decreasing = TRUE)[1], winslash = "/")
+  try(.sg_fix_dlls(exe), silent = TRUE)      # copies the DLLs the program needs next to it (Windows)
+  exe
+}
+
 .sg_tool_roots <- function() {
-  r <- c(".", "..", Sys.getenv("SANGERLY_TOOLS", ""), file.path("..", "dist", "Sangerly", "app"),
+  r <- c(".", "..", .sg_tools_home(), Sys.getenv("SANGERLY_TOOLS", ""), file.path("..", "dist", "Sangerly", "app"),
          file.path("..", "dist", "SangeRly", "app"), file.path("..", "dist_qt", "SangeRly", "app"))
   r <- r[nzchar(r) & dir.exists(r)]
   unique(normalizePath(r, winslash = "/"))
@@ -125,10 +158,25 @@
   ""
 }
 
+# Cleans what the user typed: quotes and spaces around it removed, "~" expanded, \\ turned into /. A folder is accepted too
+# (minimap2.exe / minimap2 inside it is used).
+.mm2_clean_path <- function(user) {
+  user <- trimws(gsub("^[\"']+|[\"']+$", "", trimws(user)))
+  if (!nzchar(user) || tolower(user) == "wsl") return(user)
+  p <- normalizePath(path.expand(user), winslash = "/", mustWork = FALSE)
+  if (dir.exists(p)) {
+    for (f in c("minimap2.exe", "minimap2", file.path("bin", "minimap2.exe"), file.path("bin", "minimap2")))
+      if (file.exists(file.path(p, f)) && !dir.exists(file.path(p, f))) return(normalizePath(file.path(p, f), winslash = "/"))
+    return(p)
+  }
+  if (!file.exists(p) && file.exists(paste0(p, ".exe"))) p <- paste0(p, ".exe")      # typed without .exe
+  p
+}
+
 .msa_find_minimap2 <- function(user = "") {
-  user <- trimws(user)
+  user <- .mm2_clean_path(user)
   if (tolower(user) == "wsl") return(if (nzchar(.mm2_wsl_path())) "WSL:minimap2" else "")
-  if (nzchar(user)) return(if (file.exists(user)) normalizePath(user, winslash = "/") else "")
+  if (nzchar(user)) return(if (file.exists(user) && !dir.exists(user)) normalizePath(user, winslash = "/") else "")
   cand <- c(file.path("minimap2", "minimap2.exe"), file.path("minimap2", "minimap2"),
             file.path("bin", "minimap2.exe"), file.path("bin", "minimap2"), "minimap2.exe")
   cand <- cand[file.exists(cand)]
@@ -141,6 +189,123 @@
   ""
 }
 
+# Copies the DLLs a MinGW/MSYS2 build of minimap2.exe needs (libwinpthread-1.dll, zlib1.dll) next to it, when they can be found
+# on this computer (MSYS2 folders or the PATH). Returns TRUE when something was copied.
+.mm2_fix_dlls <- function(bin) {
+  if (startsWith(bin, "WSL:")) return(FALSE)
+  length(.sg_fix_dlls(bin)$copied) > 0L
+}
+
+# ---- missing DLLs of a Windows program (minimap2.exe, iqtree3.exe, trimal.exe) ----------------------------------------------------
+# The .exe is scanned for the names of the DLLs it imports. Those that are not in Windows itself and not next to the program are
+# searched in the usual places (MSYS2, Rtools, Git for Windows, R, the PATH, the app's tools folder) and copied next to the program.
+.sg_needed_dlls <- function(bin) {
+  if (!file.exists(bin)) return(character())
+  raw <- readBin(bin, "raw", file.size(bin)); raw[raw == as.raw(0)] <- as.raw(10)
+  txt <- rawToChar(raw)
+  m <- regmatches(txt, gregexpr("[A-Za-z0-9_+.-]{3,}\\.[dD][lL][lL]", txt, perl = TRUE, useBytes = TRUE))[[1]]
+  m <- unique(m[!grepl("^(api-ms-|ext-ms-)", m, ignore.case = TRUE)])
+  sysdir <- file.path(Sys.getenv("SystemRoot", "C:/Windows"), c("System32", "SysWOW64"))
+  m[!vapply(m, function(f) any(file.exists(file.path(sysdir, f))), logical(1))]
+}
+
+.sg_dll_dirs <- function() {
+  pth <- strsplit(Sys.getenv("PATH"), ";", fixed = TRUE)[[1]]
+  drv <- paste0(LETTERS[3:8], ":")
+  roots <- c(drv, file.path(drv, "M"), file.path(drv, "msys64"), file.path(drv, "tools"))
+  ms <- c(file.path(rep(roots, each = 4), c("msys64/ucrt64/bin", "msys64/mingw64/bin", "msys64/clang64/bin", "msys64/usr/bin")),
+          file.path(roots, "ucrt64/bin"), file.path(roots, "mingw64/bin"))
+  g <- Sys.glob(c(file.path(drv, "rtools*/ucrt64/bin"), file.path(drv, "rtools*/x86_64-w64-mingw32.static.posix/bin"),
+                  file.path(drv, "rtools*/mingw64/bin"), file.path(drv, "Program Files/Git/mingw64/bin"),
+                  file.path(drv, "Program Files/R/*/bin/x64"), file.path(drv, "Program Files/R/*/bin"),
+                  file.path(drv, "Program Files/Git/usr/bin"), file.path(drv, "Program Files/*/bin"),
+                  file.path(R.home(), "bin", "x64"), file.path(R.home(), "bin")))
+  tl <- list.dirs(.sg_tools_home(), recursive = TRUE, full.names = TRUE)
+  d <- unique(c(pth, ms, g, tl, Sys.getenv("RTOOLS44_HOME"), Sys.getenv("RTOOLS45_HOME")))
+  d[nzchar(d) & dir.exists(d)]
+}
+
+# Last resort: look for one DLL anywhere in the folders where a download is usually unzipped (Downloads, Desktop, Documents, the tools folder).
+.sg_deep_find <- function(f) {
+  up <- Sys.getenv("USERPROFILE"); if (!nzchar(up)) up <- path.expand("~")
+  roots <- c(file.path(up, c("Downloads", "Desktop", "Documents")), file.path(dirname(up), "Public"), .sg_tools_home(),
+             file.path(c("C:", "D:", "E:"), "Program Files"))
+  roots <- roots[dir.exists(roots)]
+  for (r in roots) {
+    h <- tryCatch(list.files(r, pattern = paste0("^", gsub("\\.", "\\\\.", f), "$"), recursive = TRUE, full.names = TRUE, ignore.case = TRUE),
+                  error = function(e) character())
+    h <- h[!dir.exists(h)]
+    if (length(h)) return(h[1])
+  }
+  NULL
+}
+
+# Copies the DLLs a program needs next to it. Returns list(copied = names, missing = names that were not found anywhere).
+.sg_fix_dlls <- function(bin) {
+  out <- list(copied = character(), missing = character())
+  if (.Platform$OS.type != "windows" || !nzchar(bin) || !file.exists(bin)) return(out)
+  dest <- dirname(normalizePath(bin, winslash = "/"))
+  need <- .sg_needed_dlls(bin)
+  need <- need[!file.exists(file.path(dest, need))]
+  if (!length(need)) return(out)
+  dirs <- .sg_dll_dirs(); dirs <- dirs[normalizePath(dirs, winslash = "/", mustWork = FALSE) != dest]
+  for (f in need) {
+    hit <- NULL
+    for (d in dirs) if (file.exists(file.path(d, f))) { hit <- file.path(d, f); break }
+    if (is.null(hit)) hit <- .sg_deep_find(f)
+    if (!is.null(hit) && isTRUE(file.copy(hit, file.path(dest, f)))) out$copied <- c(out$copied, f)
+    else out$missing <- c(out$missing, f)
+  }
+  # a DLL that is itself missing something (libstdc++ needs libgcc / libwinpthread): one more round for the new files
+  for (f in out$copied) {
+    n2 <- .sg_needed_dlls(file.path(dest, f)); n2 <- n2[!file.exists(file.path(dest, n2))]
+    for (g in n2) for (d in dirs) if (file.exists(file.path(d, g))) { file.copy(file.path(d, g), file.path(dest, g)); out$copied <- c(out$copied, g); break }
+  }
+  out$missing <- setdiff(out$missing, out$copied)
+  out
+}
+
+# Human-readable text for a program that cannot start because of DLLs; "" when nothing is missing.
+.sg_dll_report <- function(bin, program) {
+  r <- .sg_fix_dlls(bin)
+  if (!length(r$missing)) return("")
+  paste0(program, " needs these DLL files, which were not found on this computer: ", paste(r$missing, collapse = ", "),
+         ". Choose them together with ", basename(bin), " (in the file window press Ctrl+A to select the program and all the .dll files ",
+         "from the same folder of the download), or copy them into ", dirname(bin), ".")
+}
+
+# Runs  minimap2 --version  to see that the file really starts. Returns list(ok, version, message).
+.mm2_check <- function(bin, retry = TRUE) {
+  if (!nzchar(bin)) return(list(ok = FALSE, version = "", message = "No file."))
+  out <- tryCatch(suppressWarnings(
+    if (startsWith(bin, "WSL:")) system2("wsl", c("-e", .mm2_wsl_path(), "--version"), stdout = TRUE, stderr = TRUE)
+    else system2(bin, "--version", stdout = TRUE, stderr = TRUE)),
+    error = function(e) structure(character(), status = -1L, err = conditionMessage(e)))
+  st <- attr(out, "status"); st <- if (is.null(st)) 0L else as.integer(st)
+  v <- trimws(out[nzchar(trimws(out))])
+  if (st == 0L && length(v) && grepl("^[0-9]+\\.[0-9]", v[length(v)])) return(list(ok = TRUE, version = v[length(v)], message = ""))
+  if (retry && .mm2_dll_missing(st) && .mm2_fix_dlls(bin)) return(.mm2_check(bin, retry = FALSE))
+  if (.mm2_dll_missing(st) && !startsWith(bin, "WSL:")) {
+    r <- .sg_dll_report(bin, "minimap2")
+    if (nzchar(r)) return(list(ok = FALSE, version = "", message = r))
+  }
+  list(ok = FALSE, version = "", message = .mm2_explain(st, attr(out, "err")))
+}
+
+# Windows reports a missing DLL as 0xC0000135; R shows only the low 16 bits (309) for it.
+.mm2_dll_missing <- function(st) {
+  st <- suppressWarnings(as.numeric(st))
+  !is.na(st) && st %in% c(309, 3221225781, -1073741515)
+}
+
+.mm2_explain <- function(st, detail = NULL) {
+  st <- suppressWarnings(as.numeric(st))
+  if (.mm2_dll_missing(st))
+    return("Windows could not start minimap2 because a DLL is missing. Copy libwinpthread-1.dll and zlib1.dll into the folder of minimap2.exe (they are in the bin folder of MSYS2, for example D:/M/msys64/ucrt64/bin), or choose them together with minimap2.exe.")
+  if (!is.na(st) && st %in% c(126, 127)) return("The file could not be run. Check the path, and that it is the Windows program (minimap2.exe).")
+  paste0("minimap2 did not start (exit code ", if (is.na(st)) "?" else format(st, scientific = FALSE), ")", if (length(detail) && nzchar(detail[1])) paste0(": ", detail[1]) else ".")
+}
+
 # C:/Users/x/file  ->  /mnt/c/Users/x/file  (the path of a Windows file as WSL sees it)
 .wsl_path <- function(p) {
   p <- gsub("\\\\", "/", normalizePath(p, winslash = "/", mustWork = FALSE))
@@ -151,6 +316,7 @@
 # runs minimap2 on a reference and named query sequences; returns the lines of the SAM output
 .mm2_sam <- function(bin, ref_seq, qseqs) {
   d <- tempfile("mm2_"); dir.create(d); on.exit(unlink(d, recursive = TRUE), add = TRUE)
+  d <- normalizePath(d, winslash = "/")
   rf <- file.path(d, "ref.fa"); qf <- file.path(d, "q.fa"); of <- file.path(d, "out.sam"); lf <- file.path(d, "log.txt")
   writeLines(c(">ref", ref_seq), rf)
   writeLines(as.vector(rbind(paste0(">", names(qseqs)), unname(qseqs))), qf)
@@ -163,8 +329,10 @@
   }
   st <- tryCatch(suppressWarnings(system2(cmd, args, stdout = of, stderr = lf)),
                  error = function(e) stop("minimap2 could not be run: ", conditionMessage(e)))
-  if (!identical(as.integer(st), 0L) || !file.exists(of))
-    stop("minimap2 failed. Its message: ", paste(utils::tail(if (file.exists(lf)) readLines(lf, warn = FALSE) else "", 5), collapse = " "))
+  if (!identical(suppressWarnings(as.integer(st)), 0L) || !file.exists(of)) {
+    msg <- paste(utils::tail(if (file.exists(lf)) readLines(lf, warn = FALSE) else "", 5), collapse = " ")
+    stop("minimap2 failed. ", if (nzchar(trimws(msg))) paste0("Its message: ", msg) else .mm2_explain(st))
+  }
   readLines(of, warn = FALSE)
 }
 

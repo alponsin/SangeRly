@@ -396,9 +396,9 @@ sg_dlgroup <- function(..., label = "Save", icon = "floppy-disk", class = NULL) 
     shiny::tags$div(class = paste(c("sg-dlgroup", class), collapse = " "), `data-label` = label, `data-icon` = icon, ...))
 }
 
-sg_fold <- function(title, ..., open = FALSE, class = NULL) {
+sg_fold <- function(title, ..., open = FALSE, class = NULL, id = NULL) {
   shiny::tagList(.sg_ui_head(),
-    shiny::tags$details(class = paste(c("sg-fold card mb-3", class), collapse = " "), open = if (isTRUE(open)) NA else NULL,
+    shiny::tags$details(id = id, class = paste(c("sg-fold card mb-3", class), collapse = " "), open = if (isTRUE(open)) NA else NULL,
       shiny::tags$summary(class = "card-header fw-semibold", title),
       shiny::div(class = "card-body", ...)))
 }
@@ -420,44 +420,45 @@ sg_findbtn <- function(ns, id = "findwrap") {
       title = "Find a sequence (Ctrl+F)", shiny::icon("magnifying-glass"), " Find", shiny::span(class = "sg-kbd", "Ctrl+F")))
 }
 
-sg_findbar <- function(ns, hint = NULL, id = "findwrap") {
+sg_findbar <- function(ns, hint = NULL, id = "findwrap", pre = "find") {
   if (is.null(hint)) hint <- paste("Finds the sequence and its reverse complement in every sequence (strand + = as typed,",
                                    "strand - = reverse complement). The hits are coloured in the editor; click a row of the result,",
                                    "or use the arrows, to go to a hit. Enter = find (again = next hit), Shift+Enter = previous hit, Esc = close.")
   shiny::tagList(.sg_ui_head(),
-    shiny::div(id = ns(id), class = "sg-findwrap", `data-close` = ns("find_close"),
+    shiny::div(id = ns(id), class = "sg-findwrap", `data-close` = ns(paste0(pre, "_close")),
       shiny::div(class = "sg-find",
         shiny::icon("magnifying-glass"),
-        shiny::textInput(ns("find_pat"), NULL, "", placeholder = "Find a sequence (IUPAC letters), both strands", width = "320px"),
-        shiny::selectInput(ns("find_mm"), NULL, c("exact" = 0, "1 mismatch" = 1, "2 mismatches" = 2, "3 mismatches" = 3), width = "130px"),
-        shiny::actionButton(ns("find_go"), "Find", class = "btn-primary btn-sm"),
-        shiny::actionButton(ns("find_prev"), shiny::icon("chevron-up"), class = "btn-sm btn-outline-secondary sg-find-prev", title = "Previous hit (Shift+Enter)"),
-        shiny::actionButton(ns("find_next"), shiny::icon("chevron-down"), class = "btn-sm btn-outline-secondary sg-find-next", title = "Next hit (Enter)"),
-        shiny::span(class = "sg-find-count", shiny::textOutput(ns("find_count"), inline = TRUE)),
+        shiny::textInput(ns(paste0(pre, "_pat")), NULL, "", placeholder = "Find a sequence (IUPAC letters), both strands", width = "320px"),
+        shiny::selectInput(ns(paste0(pre, "_mm")), NULL, c("exact" = 0, "1 mismatch" = 1, "2 mismatches" = 2, "3 mismatches" = 3), width = "130px"),
+        shiny::actionButton(ns(paste0(pre, "_go")), "Find", class = "btn-primary btn-sm"),
+        shiny::actionButton(ns(paste0(pre, "_prev")), shiny::icon("chevron-up"), class = "btn-sm btn-outline-secondary sg-find-prev", title = "Previous hit (Shift+Enter)"),
+        shiny::actionButton(ns(paste0(pre, "_next")), shiny::icon("chevron-down"), class = "btn-sm btn-outline-secondary sg-find-next", title = "Next hit (Enter)"),
+        shiny::span(class = "sg-find-count", shiny::textOutput(ns(paste0(pre, "_count")), inline = TRUE)),
         sg_hint(hint),
         shiny::span(class = "sg-grow"),
         shiny::tags$button(type = "button", class = "sg-find-x", title = "Close (Esc)", shiny::HTML("&times;"))),
-      shiny::div(class = "sg-find-res", DT::DTOutput(ns("find_tbl")))))
+      shiny::div(class = "sg-find-res", DT::DTOutput(ns(paste0(pre, "_tbl"))))))
 }
 
 # The search of sg_findbar(). get_aln() returns a named character vector (the rows of the alignment, gaps as "-") or NULL
 # (then "Align the sequences first" / "Open a sequence file first" is shown with msg_none). editor_id = full id of the editor
 # (ns("editor")). Returns the reactiveVal that holds the hits, so that the module can clear it (for example when another file opens).
-sg_find_server <- function(input, output, session, get_aln, editor_id, msg_none = "Open or align sequences first.") {
+sg_find_server <- function(input, output, session, get_aln, editor_id, msg_none = "Open or align sequences first.", pre = "find") {
+  IN <- function(x) input[[paste0(pre, "_", x)]]
   hits <- shiny::reactiveVal(NULL)
   idx <- shiny::reactiveVal(0L)
   goto <- function(h, i) {
     session$sendCustomMessage("msaed_goto", list(id = editor_id, name = h$Sequence[i], row = h$Row[i],
                                                  c0 = h$Start[i] - 1L, c1 = h$End[i] - 1L))
   }
-  shiny::observeEvent(input$find_go, {
+  shiny::observeEvent(input[[paste0(pre, "_go")]], {
     aln <- get_aln()
     if (is.null(aln) || !length(aln)) { shiny::showNotification(msg_none, type = "warning"); return() }
-    pat <- input$find_pat
+    pat <- IN("pat")
     if (is.null(pat) || nchar(gsub("[^A-Za-z]", "", pat)) < 4) {
       shiny::showNotification("Type at least 4 bases.", type = "warning"); hits(NULL); idx(0L); return()
     }
-    mm <- suppressWarnings(as.integer(input$find_mm)); if (is.na(mm)) mm <- 0L
+    mm <- suppressWarnings(as.integer(IN("mm"))); if (is.na(mm)) mm <- 0L
     res <- lapply(seq_along(aln), function(i) {
       h <- .find_oligo(aln[[i]], pat, mm)
       if (is.null(h)) return(NULL)
@@ -477,17 +478,17 @@ sg_find_server <- function(input, output, session, get_aln, editor_id, msg_none 
       shiny::showNotification(sprintf("%d hit(s): coloured in the editor (yellow = as typed, green = reverse complement).", nrow(h)), type = "message")
     }
   })
-  output$find_count <- shiny::renderText({
+  output[[paste0(pre, "_count")]] <- shiny::renderText({
     h <- hits(); i <- idx()
     if (is.null(h) || i < 1L) "" else sprintf("%d / %d", i, nrow(h))
   })
-  output$find_tbl <- DT::renderDT({
+  output[[paste0(pre, "_tbl")]] <- DT::renderDT({
     h <- hits(); shiny::req(h)
     DT::datatable(h[, c("Sequence", "Strand", "Start", "End", "Mismatches", "Matched")], rownames = FALSE,
                   selection = "single", options = list(pageLength = 6, dom = "tip", scrollX = TRUE))
   })
-  shiny::observeEvent(input$find_tbl_rows_selected, {
-    h <- hits(); i <- input$find_tbl_rows_selected
+  shiny::observeEvent(input[[paste0(pre, "_tbl_rows_selected")]], {
+    h <- hits(); i <- IN("tbl_rows_selected")
     if (is.null(h) || length(i) != 1L) return()
     idx(i); goto(h, i)
   })
@@ -496,11 +497,19 @@ sg_find_server <- function(input, output, session, get_aln, editor_id, msg_none 
     i <- ((idx() - 1L + d) %% nrow(h)) + 1L
     idx(i); goto(h, i)
   }
-  shiny::observeEvent(input$find_next, step(1L))
-  shiny::observeEvent(input$find_prev, step(-1L))
-  shiny::observeEvent(input$find_close, {       # the find bar was closed: take the colours off
+  shiny::observeEvent(input[[paste0(pre, "_next")]], step(1L))
+  shiny::observeEvent(input[[paste0(pre, "_prev")]], step(-1L))
+  shiny::observeEvent(input[[paste0(pre, "_close")]], {       # the find bar was closed: take the colours off
     hits(NULL); idx(0L)
     session$sendCustomMessage("msaed_unmark", list(id = editor_id))
   })
   hits
+}
+
+
+# Example data (Assembly, Distance, MSA, Population structure, Primer design, Visualisation): kept in the GitHub repository.
+SG_EXAMPLE_URL <- "https://github.com/alponsin/SangeRly/tree/main/Data_example"
+sg_example_link <- function(label = "Download example data", class = "btn btn-outline-primary btn-sm") {
+  shiny::tags$a(href = SG_EXAMPLE_URL, target = "_blank", rel = "noopener", class = class,
+                shiny::icon("download"), " ", label)
 }

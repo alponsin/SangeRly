@@ -87,3 +87,18 @@
     setTimeout(function () { b.click(); }, 80);
   });
 })();
+
+// Clear a file input from R (Primer design > Clear all): empty the chosen file and tell Shiny the input has no value any more
+(function () {
+  function reg() {
+    if (!(window.Shiny && Shiny.addCustomMessageHandler)) return setTimeout(reg, 150);
+    Shiny.addCustomMessageHandler('sg_reset_file', function (id) {
+      var el = document.getElementById(id); if (!el) return;
+      el.value = '';
+      var grp = el.closest('.input-group'), tx = grp && grp.querySelector('input[type=text]'); if (tx) tx.value = '';
+      var bar = el.parentNode && el.parentNode.parentNode && el.parentNode.parentNode.querySelector('.progress-bar'); if (bar) bar.style.width = '0%';
+      Shiny.setInputValue(id, null);
+    });
+  }
+  reg();
+})();

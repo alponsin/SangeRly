@@ -12,11 +12,103 @@ from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QSettings, QU
 from PySide6.QtGui import QDesktopServices
 
 
-def app_base() -> Path:
+def package_dir() -> Path:
     """Folder that holds the program: next to SangeRly.exe when frozen, the repository folder otherwise."""
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
+
+
+def in_store_package(p) -> bool:
+    """True for a folder inside C:\\Program Files\\WindowsApps (a Microsoft Store / MSIX install)."""
+    return os.name == "nt" and "\\windowsapps\\" in (str(p).lower().replace("/", "\\") + "\\")
+
+
+def _stage_root() -> Path:
+    return Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "SangeRly" / "runtime"
+
+
+def staged_dir() -> Path:
+    """Where the Store package is copied to run it (one folder per package version)."""
+    return _stage_root() / package_dir().name
+
+
+def app_base() -> Path:
+    """Folder from which R, the R code and the engine are run.
+    A Store (MSIX) install lives in WindowsApps: only SangeRly.exe itself may read it, the Rscript.exe it starts gets
+    "Access is denied" (cannot load its DLLs, cannot setwd into the folder). So the R part is copied once to
+    %LOCALAPPDATA%\\SangeRly\\runtime\\<package> (ensure_staged) and run from there, like a normal install."""
+    pkg = package_dir()
+    if getattr(sys, "frozen", False) and in_store_package(pkg) and (staged_dir() / ".ok").exists():
+        return staged_dir()
+    return pkg
+
+
+def ensure_staged(log=None, tick=None) -> bool:
+    """Copy R/, app/, engine/ (and the licence files) of a Store package to the user folder, once per package version.
+    Returns True when the program can be run (nothing to do outside the Store, or the copy exists)."""
+    pkg = package_dir()
+    if not (getattr(sys, "frozen", False) and in_store_package(pkg)):
+        return True
+    st = staged_dir()
+    if (st / ".ok").exists():
+        return True
+    say = log or (lambda m: None)
+    part = st.with_name(st.name + ".part")
+    try:
+        root = _stage_root()
+        root.mkdir(parents=True, exist_ok=True)
+        shutil.rmtree(part, ignore_errors=True)
+        dirs = [d for d in ("R", "app", "engine", "licenses") if (pkg / d).is_dir()]
+        loose = [f for f in pkg.iterdir() if f.is_file() and (f.suffix.lower() in (".md", ".ico", ".cff") or f.name == "LICENSE")]
+        total = sum(len(fs) for d in dirs for _dp, _dn, fs in os.walk(pkg / d)) + len(loose)
+        say(f"[stage] first start of this version: copying R and the R code ({total} files) to {st} - this takes a minute, once")
+        n = 0
+        for d in dirs:
+            for dp, _dn, fns in os.walk(pkg / d):
+                dst = part / Path(dp).relative_to(pkg)
+                dst.mkdir(parents=True, exist_ok=True)
+                for f in fns:
+                    shutil.copyfile(Path(dp) / f, dst / f)       # content only: the copy gets the ACL of the user folder
+                    n += 1
+                    if n % 500 == 0:
+                        say(f"[stage] {n}/{total} files")
+                    if tick and n % 25 == 0:          # keep the window responsive (Windows marks a window "not responding" after ~5 s)
+                        tick()
+        part.mkdir(parents=True, exist_ok=True)
+        for f in loose:
+            shutil.copyfile(f, part / f.name)
+        part.rename(st)
+        (st / ".ok").write_text(pkg.name, encoding="utf-8")
+        for old in root.iterdir():                                # copies of older package versions
+            if old.is_dir() and old.name != st.name:
+                shutil.rmtree(old, ignore_errors=True)
+        say(f"[stage] done: {st}")
+        return True
+    except Exception as e:                                        # noqa: BLE001 - report, then fall back to the package folder
+        shutil.rmtree(part, ignore_errors=True)
+        say(f"[stage] could not copy the program to the user folder: {e}")
+        return False
+
+
+def to_runtime(p) -> str:
+    """A path inside the Store package becomes the same path in the staged copy (saved Settings point to the package)."""
+    s = str(p or "")
+    pkg = package_dir()
+    if not s or not (getattr(sys, "frozen", False) and in_store_package(pkg) and (staged_dir() / ".ok").exists()):
+        return s
+    try:
+        return str(staged_dir() / Path(s).resolve().relative_to(pkg))
+    except (ValueError, OSError):
+        return s
+
+
+def _is_under(p, folder) -> bool:
+    try:
+        Path(p).resolve().relative_to(Path(folder).resolve())
+        return True
+    except (ValueError, OSError):
+        return False
 
 
 def _setting(key: str) -> str:
@@ -70,7 +162,7 @@ def detect_rscript() -> str:
 
 
 def find_rscript() -> str:
-    s = _setting("engine/rscript")
+    s = to_runtime(_setting("engine/rscript"))
     if s and Path(s).exists():
         return s
     return detect_rscript()
@@ -109,7 +201,7 @@ def detect_project_root() -> str:
 
 def find_project_root() -> str:
     """Folder that contains R/assembly_core.R (the R code of SangeRly)."""
-    s = _setting("engine/root")
+    s = to_runtime(_setting("engine/root"))
     if is_project_root(s):
         if has_embed_support(s):
             return s
@@ -150,19 +242,29 @@ class RBridge(QObject):
         self.root = ""
 
     # ---- environment ------------------------------------------------------------------------------------------------
-    def _env(self):
-        """With the portable R the library folder is fixed; with a normal R installation the user's own library is kept."""
+    def ensure_staged(self) -> bool:
+        """Store install: copy R and the R code to the user folder first (see app_base). Safe to call every time."""
+        from PySide6.QtWidgets import QApplication
+        return ensure_staged(self.log.emit, lambda: QApplication.processEvents())
+
+    def _env(self, rscript: str = ""):
+        """The portable library folder is used only when the portable R that ships with the program is the one that runs.
+        With any other R (chosen in Settings, or installed) that R keeps its own library: a library built for another
+        R version must not be forced on it."""
         env = QProcessEnvironment.systemEnvironment()
         lib = app_base() / "R" / "library"
-        if lib.exists():
+        rs = rscript or self.rscript
+        packaged = lib.exists() and bool(rs) and _is_under(rs, app_base() / "R")
+        if packaged:
             env.insert("R_LIBS", str(lib))
             env.insert("R_LIBS_USER", "")
-        return env, lib.exists()
+        return env, packaged
 
     # ---- start / stop -----------------------------------------------------------------------------------------------
     def start(self, rscript: str = "", root: str = "") -> bool:
-        self.rscript = rscript or find_rscript()
-        self.root = root or find_project_root()
+        self.ensure_staged()
+        self.rscript = to_runtime(rscript) or find_rscript()
+        self.root = to_runtime(root) or find_project_root()
         if not self.rscript:
             msg = "Rscript was not found. Install R, or choose Rscript in Settings."
             self.log.emit("[R] " + msg)
@@ -179,7 +281,7 @@ class RBridge(QObject):
             self.log.emit(f"[R] {msg}")
             self.failed.emit(msg)
             return False
-        env, portable = self._env()
+        env, portable = self._env(self.rscript)
         self.proc.setProcessEnvironment(env)
         self.log.emit(f"[R] starting: {self.rscript}")
         self.log.emit(f"[R] R code: {self.root}")
@@ -223,7 +325,7 @@ class RBridge(QObject):
         port = _free_port()
         self._classic_url = f"http://127.0.0.1:{port}"
         self.classic = QProcess(self)
-        env, _portable = self._env()
+        env, _portable = self._env(rs)
         self.classic.setProcessEnvironment(env)
         self.classic.setProcessChannelMode(QProcess.MergedChannels)
         self.classic.readyReadStandardOutput.connect(lambda: self.log.emit("[classic] " + bytes(self.classic.readAllStandardOutput()).decode("utf-8", "replace").rstrip()))

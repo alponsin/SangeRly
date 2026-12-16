@@ -2,7 +2,7 @@
 
 **SangeRly** is a free desktop program for Sanger sequencing and DNA-barcode work, from the raw `.ab1` chromatograms to a phylogenetic tree and population-genetic statistics. It is written in R (Shiny) and comes in a native Windows window (Qt).
 
-Version **1.0.0** · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24126657.svg)](https://doi.org/10.5281/zenodo.24126657) · License: GPL-3.0-or-later
+Version **1.0.1** · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24126657.svg)](https://doi.org/10.5281/zenodo.24126657) · License: GPL-3.0-or-later
 
 <!-- Add a screenshot here: ![SangeRly](docs/screenshot.png) -->
 
@@ -110,7 +110,7 @@ Not supported. The Qt code looks for R in the usual macOS and Linux locations, s
 
 If you use SangeRly in your work, please cite it (GitHub also shows a "Cite this repository" button, made from `CITATION.cff`):
 
-> Alponsin, Putra, A. E. (2026). *Sangerly: R Shiny application for Sanger sequence assembly, BLAST identification, alignment and phylogeny* (Version 1.0.0) [Software]. https://doi.org/10.5281/zenodo.24126657
+> Alponsin, Putra, A. E. (2026). *Sangerly: R Shiny application for Sanger sequence assembly, BLAST identification, alignment and phylogeny* (Version 1.0.1) [Software]. https://doi.org/10.5281/zenodo.24126657
 
 The **About and citation** page in the program lists the references of the methods it uses (and of IQ-TREE, trimAl and minimap2, which you should cite when you use their results).
 

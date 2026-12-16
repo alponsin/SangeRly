@@ -1,0 +1,6 @@
+# Uji modul sendiri-sendiri (tanpa SangerRly):  shiny::runApp("pooler_standalone_app.R")
+library(shiny)
+source(if (file.exists("R/primer_pooler_module.R")) "R/primer_pooler_module.R" else "primer_pooler_module.R")
+ui <- fluidPage(titlePanel("Multiplex / Pooler"), primerPoolerUI("pooler"))
+server <- function(input, output, session) primerPoolerServer("pooler")
+shinyApp(ui, server)

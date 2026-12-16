@@ -49,8 +49,8 @@ helpUI <- function(id) {
            "Filogeni: bangun pohon neighbour-joining dan pohon maximum-likelihood dengan IQ-TREE."),
         li("Visualisation: export Newick for iTOL, ChiPlot or tvBOT, or draw the figure here.",
            "Visualisasi: ekspor Newick untuk iTOL, ChiPlot atau tvBOT, atau gambar figurnya di sini."),
-        li("More > Project and report: save the whole project (.rds) and download the report with the Methods paragraph. Use 'Load example data' to try the program.",
-           "More > Project and report: simpan seluruh proyek (.rds) dan unduh laporan beserta paragraf Methods. Pakai 'Load example data' untuk mencoba program."))),
+        li("More > Project and report: save the whole project (.rds) and download the report with the Methods paragraph. Use 'Load example data' to try the program, or 'Download example data' for real example files.",
+           "More > Project and report: simpan seluruh proyek (.rds) dan unduh laporan beserta paragraf Methods. Pakai 'Load example data' untuk mencoba program, atau 'Download example data' untuk berkas contoh asli."))),
 
     sec("Antivirus and Windows Defender", "Antivirus dan Windows Defender",
       p("SangeRly contains thousands of small files (R, packages, IQ-TREE, trimAl). Antivirus programs scan each of them, which makes the start slow. Some antivirus programs also report a false alarm on programs such as IQ-TREE or trimAl, because they are unsigned command-line tools.",

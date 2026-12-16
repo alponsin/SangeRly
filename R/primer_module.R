@@ -156,6 +156,83 @@
 })();
 
 )-----"
+# Right-click on a selected primer (in a table, a text box or the text of a report) -> copy its complement or reverse complement.
+# Works anywhere inside the primer tab; only a selection made of IUPAC letters (A C G T U and the ambiguity codes) opens the menu,
+# every other right-click keeps the normal browser menu.
+.pr_ctx_js <- r"-----(
+(function () {
+  if (window.__sgPrCtx) return; window.__sgPrCtx = true;
+  var COMP = { A: 'T', C: 'G', G: 'C', T: 'A', U: 'A', M: 'K', R: 'Y', S: 'S', V: 'B', W: 'W', Y: 'R', H: 'D', K: 'M', D: 'H', B: 'V', N: 'N' };
+  var menu = null;
+  function selectedText(t) {
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') && typeof t.selectionStart === 'number' && t.selectionEnd > t.selectionStart)
+      return t.value.substring(t.selectionStart, t.selectionEnd);
+    var s = window.getSelection ? window.getSelection() : null;
+    return s ? s.toString() : '';
+  }
+  function clean(x) {                                     // "5'-ACG TT-3'" -> "ACGTT"; null when it is not a DNA sequence (or too short)
+    var y = x.replace(/[35][\u2032\u2019']/g, '').replace(/[\s\d\-]/g, '');
+    return (y.length >= 5 && /^[ACGTUMRSVWYHKDBNacgtumrsvwyhkdbn]+$/.test(y)) ? y : null;
+  }
+  function comp(s, rev) {
+    var o = [], i, c, k;
+    for (i = 0; i < s.length; i++) {
+      c = s.charAt(i); k = COMP[c.toUpperCase()]; if (!k) k = c;
+      o.push(c === c.toLowerCase() ? k.toLowerCase() : k);
+    }
+    if (rev) o.reverse();
+    return o.join('');
+  }
+  function toast(msg) {
+    var d = document.createElement('div');
+    d.textContent = msg;
+    d.style.cssText = 'position:fixed;z-index:100000;left:50%;bottom:28px;transform:translateX(-50%);background:#1f2933;color:#fff;padding:7px 16px;border-radius:6px;font:13px Segoe UI,Arial,sans-serif;box-shadow:0 2px 10px rgba(0,0,0,.3)';
+    document.body.appendChild(d); setTimeout(function () { d.remove(); }, 1600);
+  }
+  function copy(text, label) {
+    function done() { toast(label + ': ' + (text.length > 40 ? text.substring(0, 37) + '...' : text)); }
+    function fallback() {
+      var ta = document.createElement('textarea'); ta.value = text; ta.style.cssText = 'position:fixed;left:-1000px;top:0';
+      document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); done(); } catch (e) { toast('Copy failed'); }
+      ta.remove();
+    }
+    if (navigator.clipboard && window.isSecureContext) navigator.clipboard.writeText(text).then(done, fallback); else fallback();
+  }
+  function close() { if (menu) { menu.remove(); menu = null; } }
+  function item(label, sub, fn) {
+    var b = document.createElement('div');
+    b.style.cssText = 'padding:6px 14px;cursor:pointer;white-space:nowrap';
+    var t = document.createElement('div'); t.textContent = label; t.style.fontWeight = '600'; b.appendChild(t);
+    var u = document.createElement('div'); u.textContent = sub; u.style.cssText = 'font:11.5px Consolas,Menlo,monospace;color:#6b7785;max-width:360px;overflow:hidden;text-overflow:ellipsis'; u.className = 'no-i18n'; b.appendChild(u);
+    b.addEventListener('mouseenter', function () { b.style.background = '#e8f0fe'; });
+    b.addEventListener('mouseleave', function () { b.style.background = ''; });
+    b.addEventListener('mousedown', function (e) { e.preventDefault(); e.stopPropagation(); });
+    b.addEventListener('click', function (e) { e.preventDefault(); e.stopPropagation(); close(); fn(); });
+    return b;
+  }
+  document.addEventListener('contextmenu', function (e) {
+    var t = e.target;
+    if (!t || !t.closest || !t.closest('.pr-root')) { close(); return; }
+    var sq = clean(selectedText(t));
+    if (!sq) { close(); return; }
+    e.preventDefault(); close();
+    var c = comp(sq, false), rc = comp(sq, true);
+    menu = document.createElement('div');
+    menu.style.cssText = 'position:fixed;z-index:100000;background:#fff;border:1px solid #cbd2d9;border-radius:6px;box-shadow:0 4px 16px rgba(0,0,0,.2);padding:4px 0;font:13px Segoe UI,Arial,sans-serif;color:#1f2933;min-width:200px';
+    menu.appendChild(item('Copy complement', c, function () { copy(c, 'Complement copied'); }));
+    menu.appendChild(item('Copy reverse complement', rc, function () { copy(rc, 'Reverse complement copied'); }));
+    menu.appendChild(item('Copy selection', sq, function () { copy(sq, 'Copied'); }));
+    document.body.appendChild(menu);
+    var w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = Math.max(4, Math.min(e.clientX, window.innerWidth - w - 4)) + 'px';
+    menu.style.top = Math.max(4, Math.min(e.clientY, window.innerHeight - h - 4)) + 'px';
+  });
+  document.addEventListener('mousedown', function (e) { if (menu && !menu.contains(e.target)) close(); }, true);
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') close(); });
+  window.addEventListener('scroll', close, true); window.addEventListener('resize', close);
+})();
+)-----"
 .pr_card <- function(title, ...) div(class = "card mb-3", div(class = "card-header fw-semibold", title), div(class = "card-body", ...))
 .pr_nz <- function(x, d) if (is.null(x) || length(x) == 0L || is.na(x[1])) d else x[1]
 .pr_aln_vec <- function(x) {
@@ -171,8 +248,43 @@
 }
 .pr_read_txt <- function(txt, file) {
   x <- character()
-  if (!is.null(file) && nrow(file) > 0L) x <- c(x, readLines(file$datapath[1], warn = FALSE))
+  if (!is.null(file) && nrow(file) > 0L) x <- c(x, pr_read_seqfile(file$datapath[1], file$name[1]))   # FASTA, GenBank, SnapGene (.dna / .rna)
   c(x, if (!is.null(txt) && nzchar(txt)) txt)
+}
+
+# one-line description of an uploaded file / pasted text, independent of any analysis: type, records, lengths, features
+.pr_file_sum <- function(file = NULL, txt = NULL, label = "") {
+  out <- list()
+  if (!is.null(file) && nrow(file) > 0L) for (i in seq_len(nrow(file))) {
+    f <- file$name[i]; fp <- file$datapath[i]
+    r <- tryCatch({
+      kind <- "FASTA / text"; nft <- NA_integer_
+      if (pr_is_snapgene(fp)) kind <- "SnapGene"
+      else { ln <- readLines(fp, n = 5L, warn = FALSE); if (any(grepl("^LOCUS\\s", ln))) kind <- "GenBank" }
+      an <- if (kind != "FASTA / text") tryCatch(pr_read_annot(fp, f), error = function(e) NULL) else NULL
+      if (!is.null(an)) nft <- nrow(an$features) + nrow(an$primers)
+      x <- pr_parse_fasta(pr_read_seqfile(fp, f))
+      list(ok = TRUE, kind = kind, n = length(x), len = nchar(gsub("[^A-Za-z]", "", x)), nm = names(x), nft = nft)
+    }, error = function(e) list(ok = FALSE, msg = conditionMessage(e)))
+    r$file <- f; r$label <- label; out[[length(out) + 1L]] <- r
+  }
+  if (!is.null(txt) && nzchar(trimws(txt))) {
+    x <- tryCatch(pr_parse_fasta(txt), error = function(e) character())
+    if (length(x)) out[[length(out) + 1L]] <- list(ok = TRUE, kind = "pasted text", n = length(x), len = nchar(gsub("[^A-Za-z]", "", x)), nm = names(x), nft = NA_integer_, file = "pasted sequence", label = label)
+  }
+  out
+}
+.pr_file_sum_ui <- function(items) {
+  if (!length(items)) return(tags$div(class = "alert alert-secondary py-2 mb-2", icon("circle-info"), " Nothing loaded yet. Upload a FASTA, GenBank or SnapGene file, or paste a sequence: it is listed here as soon as it is read."))
+  tags$div(class = "mb-2", lapply(items, function(r) {
+    if (!isTRUE(r$ok)) return(tags$div(class = "alert alert-danger py-2 mb-1", icon("triangle-exclamation"), sprintf(" %s: cannot be read (%s)", r$file, r$msg)))
+    if (!length(r$len) || r$n == 0L) return(tags$div(class = "alert alert-warning py-2 mb-1", icon("triangle-exclamation"), sprintf(" %s: no sequence found in the file.", r$file)))
+    det <- if (r$n == 1L) sprintf("%s nt", format(r$len, big.mark = ",")) else sprintf("%d records, %s-%s nt", r$n, format(min(r$len), big.mark = ","), format(max(r$len), big.mark = ","))
+    ft <- if (!is.na(r$nft)) sprintf(", %d annotated feature(s)", r$nft) else ""
+    nm <- if (r$n == 1L && length(r$nm) && nzchar(r$nm[1])) sprintf(" [%s]", substr(r$nm[1], 1, 60)) else ""
+    tags$div(class = "alert alert-success py-2 mb-1", icon("circle-check"),
+             tags$b(sprintf(" %s", r$file)), sprintf(" (%s%s): %s%s%s", r$kind, if (nzchar(r$label)) paste0(", ", r$label) else "", det, ft, nm))
+  }))
 }
 # sequence of the template with the primers highlighted; the numbers are positions on the record
 .pr_seq_html <- function(seq, win, a, b, marks, width = 50L, block = 10L, junc = NULL) {
@@ -236,8 +348,9 @@ primerUI <- function(id) {
   condm <- function(expr, ...) conditionalPanel(sprintf(expr, ns("mode")), ...)
   tagList(
     tags$script(HTML(.pr_msa_js)),
+    tags$script(HTML(.pr_ctx_js)),
     tags$style(HTML(.pr_css)),
-    div(class = "container-fluid",
+    div(class = "container-fluid pr-root",
       h3(icon("dna"), " ", span(class = "i18n", `data-en` = "Primer mining and design", `data-id` = "Penambangan dan desain primer", "Primer mining and design")),
       p(class = "text-muted", "Find sequences (NCBI) and primers (BOLD, PR2, PrimerBank, qPrimerDB), design primers for PCR, sequencing, exon junctions or degenerate primers, check their quality and BLAST them."),
       div(class = "sg-bar",
@@ -328,17 +441,20 @@ primerUI <- function(id) {
             column(4,
               .pr_card("What to design",
                 radioButtons(ns("mode"), NULL, c("Conventional PCR (primer pair)" = "pcr", "Sequencing primers (Sanger, with walking)" = "seq",
-                                                  "mRNA exon-exon junction" = "junction", "Degenerate primers (from an alignment)" = "degen"))),
+                                                  "mRNA exon-exon junction" = "junction", "Degenerate primers (from an alignment)" = "degen")),
+                actionButton(ns("clear_all"), "Clear all (new design)", icon = icon("eraser"), class = "btn-sm btn-outline-danger"),
+                helpText("New data (another sequence, region or mode) removes the earlier design by itself. Clear all also removes the quality, binding and BLAST results and the template you typed; the sequence list of step 1 stays.")),
               .pr_card("Template",
                 conditionalPanel(sprintf("(['pcr','seq'].indexOf(input['%s']) >= 0 && input['%s'] == 'gb') || (input['%s'] == 'junction' && input['%s'] == 'gb')", ns("mode"), ns("tpl_src"), ns("mode"), ns("tx_src")),
-                  fileInput(ns("gb_file"), NULL, buttonLabel = "GenBank file ...", placeholder = "load your own .gb / .gbk (or use a record of step 1)")),
+                  fileInput(ns("gb_file"), NULL, buttonLabel = "GenBank / SnapGene file ...", placeholder = "your own .gb / .gbk / .dna / .rna (or a record of step 1)")),
                 conditionalPanel(sprintf("input['%s'] == 'pcr' || input['%s'] == 'seq'", ns("mode"), ns("mode")),
-                  radioButtons(ns("tpl_src"), NULL, c("Paste or upload" = "paste", "A sequence of step 1" = "pool",
+                  radioButtons(ns("tpl_src"), NULL, c("Paste or upload" = "paste", "A sequence of step 1 (or sent from Open)" = "pool",
                                                        "Annotated GenBank record (step 1)" = "gb",
                                                        "Consensus of the alignment" = "cons", "Assembly consensus" = "asm")),
                   conditionalPanel(sprintf("input['%s'] == 'paste'", ns("tpl_src")),
                     textAreaInput(ns("tpl_txt"), NULL, rows = 5, placeholder = "FASTA or plain sequence (cDNA / mRNA for junctions)"),
-                    fileInput(ns("tpl_file"), NULL, buttonLabel = "File ...", placeholder = "no file")),
+                    fileInput(ns("tpl_file"), NULL, buttonLabel = "File ...", placeholder = "FASTA, GenBank, SnapGene .dna / .rna"),
+                    helpText("A file open in the 'Open and view files' tab can also be sent here with its 'Send to' button (it then appears under 'A sequence of step 1').")),
                   conditionalPanel(sprintf("input['%s'] == 'pool'", ns("tpl_src")), selectInput(ns("tpl_pick"), "Sequence", choices = NULL)),
                   conditionalPanel(sprintf("input['%s'] == 'gb'", ns("tpl_src")),
                     selectizeInput(ns("gb_feat"), "Target gene / feature", choices = NULL, options = list(placeholder = "type to search, e.g. rbcL")),
@@ -382,6 +498,13 @@ primerUI <- function(id) {
                   tags$details(tags$summary(strong("Reaction (for Tm)")),
                     fluidRow(column(6, numericInput(ns("na"), "Na+ / K+ (mM)", 50)), column(6, numericInput(ns("mg"), "Mg2+ (mM)", 1.5))),
                     fluidRow(column(6, numericInput(ns("dntp"), "dNTP (mM)", 0.2)), column(6, numericInput(ns("conc"), "Primer (nM)", 200)))),
+                  tags$details(open = NA, tags$summary(strong("Annealing temperature (Ta)")),
+                    numericInput(ns("ta_delta"), "Ta = lowest primer Tm minus (C)", 5, 0, 15, step = 0.5),
+                    checkboxInput(ns("ta_fit"), "Design the primers for a Ta that I choose", FALSE),
+                    conditionalPanel(sprintf("input['%s']", ns("ta_fit")),
+                      numericInput(ns("ta_set"), "Ta wanted (C)", 58, 40, 72, step = 0.5),
+                      helpText("The primers are then designed with Tm = Ta + the value above (+/- 2.5 C); the Tm min / opt / max boxes are not used. A pair of this kind can be used without a temperature gradient.")),
+                    helpText("Every pair in the result gets a Ta (lowest primer Tm minus this value; 5 C is the usual rule for conventional PCR; with a probe the Ta is lowest Tm minus 1 C, about 60 C).")),
                   condm("input['%s'] == 'seq'",
                     tags$details(open = NA, tags$summary(strong("Sequencing")),
                       numericInput(ns("sq_offset"), "Bases lost after the primer", 50, 0, 200),
@@ -403,8 +526,9 @@ primerUI <- function(id) {
                     conditionalPanel(sprintf("input['%s']", ns("probe")), numericInput(ns("probe_delta"), "Probe Tm above the primers", 8, 3, 15)))),
                 actionButton(ns("design_go"), "Design primers", icon = icon("wand-magic-sparkles"), class = "btn-primary"))),
             column(8,
+              uiOutput(ns("loaded_info")),
               conditionalPanel(sprintf("input['%s'] == 'junction'", ns("mode")),
-                .pr_card("Transcript and its exons", plotOutput(ns("tx_map"), height = "230px"), DT::DTOutput(ns("tx_tbl")))),
+                .pr_card("Transcript and its exons", uiOutput(ns("tx_hint")), plotOutput(ns("tx_map"), height = "230px"), DT::DTOutput(ns("tx_tbl")))),
               conditionalPanel(sprintf("input['%s'] == 'degen'", ns("mode")),
                 .pr_card("Alignment view: consensus, variation and conservation",
                   uiOutput(ns("msa_ctl")),
@@ -416,13 +540,19 @@ primerUI <- function(id) {
                 div(class = "mt-2",
                   actionButton(ns("send_ana"), "Send selected to Quality", icon = icon("arrow-right")))),
               .pr_card("Primer positions", uiOutput(ns("design_detail")), uiOutput(ns("map_ui"))),
-              .pr_card("Template sequence", uiOutput(ns("seq_view")))))),
+              .pr_card("Template sequence",
+                uiOutput(ns("sv_pick")),
+                tags$style(HTML(sprintf("#%s{height:520px} #%s .sgv{height:520px}", ns("tpl_sv"), ns("tpl_sv")))),
+                uiOutput(ns("sv_hint")),
+                div(id = ns("tpl_sv"), class = "sgv-host", style = "display:none"),
+                uiOutput(ns("seq_view")))))),
         # ------------------------------------------------------------------------------------------------ 3
         tabPanel("Quality", value = "ana", br(),
           fluidRow(class = "sg-siderow",
             column(4,
               .pr_card("Primers",
                 textAreaInput(ns("prim_txt"), NULL, rows = 9, placeholder = "One per line:  name  sequence   (or just the sequence, or FASTA)\nDegenerate letters (R Y S W K M B D H V N) are accepted."),
+                fileInput(ns("prim_file"), NULL, buttonLabel = "Primer file ...", placeholder = "CSV / TSV / XLSX / FASTA / text: listed and analysed at once"),
                 helpText("Tm uses the reaction settings of the Design tab."),
                 checkboxInput(ns("bind_on"), "Check binding in a set of sequences", FALSE),
                 conditionalPanel(sprintf("input['%s']", ns("bind_on")),
@@ -468,26 +598,42 @@ primerUI <- function(id) {
                   tags$li("The search runs on the NCBI website (your browser); the app only fills in the primers. Database, organism and product size are chosen there."),
                   tags$li(strong("Primer-BLAST"), ": checks where the pair amplifies and what else it amplifies (specificity)."),
                   tags$li(strong("BLAST"), ": searches each primer separately (short-sequence settings) to see all places it binds."),
-                  tags$li("If NCBI refuses a degenerate primer, pick one variant (or replace the ambiguous letter) and send it again.")))))))))
+                  tags$li("If NCBI refuses a degenerate primer, pick one variant (or replace the ambiguous letter) and send it again.")))))),
+        snpTab(ns),
+        # ------------------------------------------------------------------------------------------------ multiplex / pooler
+        tabPanel("Multiplex panel", value = "panel", br(), multiplexPanelUI(ns("panel"))),
+        tabPanel("Tiling panel", value = "pooler", br(),
+          tabsetPanel(id = ns("tl_t"),
+            tabPanel("Tiling design", value = "tiling", br(), tilingUI(ns("tiling"))),
+            tabPanel("Check / mix oligos", value = "check", br(),
+              helpText("Any list of primers and probes: dimer map, pools, Ta, RT-qPCR channels and the master mix. The Multiplex panel and the Tiling design send their primers here."),
+              primerPoolerUI(ns("pooler"))))))))
 }
 
 primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NULL), aln_all = reactive(NULL), email = reactive("")) {
   moduleServer(id, function(input, output, session) {
     ns <- session$ns
     rv <- reactiveValues(bpdb = NULL, bold = NULL, pool = NULL, aln = NULL, design = NULL, prim = NULL, ana = NULL, pairs = NULL, bind = NULL,
-                         hits = NULL, amp = NULL, lib_sel = NULL, gb = NULL, gb_err = NULL, spliced = NULL, tx_sel = NULL, bl = NULL, bl_err = NULL)
+                         hits = NULL, amp = NULL, lib_sel = NULL, gb = NULL, gb_err = NULL, spliced = NULL, tx_sel = NULL, bl = NULL, bl_err = NULL,
+                         design_key = NULL, grace = Sys.time() - 3600)
     notify <- function(msg, type = "error", dur = 12) showNotification(msg, type = type, duration = dur)
     prog <- function(m) tryCatch(incProgress(0, detail = m), error = function(e) NULL)
 
     prm <- reactive({
-      pr_params(len_min = as.integer(.pr_nz(input$len_min, 18)), len_opt = as.integer(.pr_nz(input$len_opt, 20)), len_max = as.integer(.pr_nz(input$len_max, 25)),
+      p0 <- pr_params(len_min = as.integer(.pr_nz(input$len_min, 18)), len_opt = as.integer(.pr_nz(input$len_opt, 20)), len_max = as.integer(.pr_nz(input$len_max, 25)),
                 tm_min = .pr_nz(input$tm_min, 57), tm_opt = .pr_nz(input$tm_opt, 60), tm_max = .pr_nz(input$tm_max, 63),
                 gc_min = .pr_nz(input$gc_min, 40), gc_max = .pr_nz(input$gc_max, 60), gc_opt = mean(c(.pr_nz(input$gc_min, 40), .pr_nz(input$gc_max, 60))),
                 prod_min = as.integer(.pr_nz(input$prod_min, 100)), prod_max = as.integer(.pr_nz(input$prod_max, 700)),
                 max_dtm = .pr_nz(input$max_dtm, 3), na = .pr_nz(input$na, 50), mg = .pr_nz(input$mg, 1.5),
                 dntp = .pr_nz(input$dntp, 0.2), conc = .pr_nz(input$conc, 200),
                 n_out = max(1L, min(50L, as.integer(.pr_nz(input$n_out, 5)))))
+      if (isTRUE(input$ta_fit) && is.finite(.pr_nz(input$ta_set, NA_real_))) {        # primers fitted to the Ta that was chosen
+        c0 <- input$ta_set + .pr_nz(input$ta_delta, 5); p0$tm_opt <- c0; p0$tm_min <- c0 - 2.5; p0$tm_max <- c0 + 2.5
+      }
+      p0
     })
+    ta_delta_now <- reactive(if (isTRUE(input$probe)) NULL else .pr_nz(input$ta_delta, 5))
+    ta_mode_now <- reactive(if (isTRUE(input$probe)) "qpcr" else "conv")
 
     # ---------------------------------------------------------------------------------------------- 1. sequences
     mk_recs <- function(seqs, source) {
@@ -534,12 +680,24 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
     # a GenBank file of the user (Design tab): annotated record, its genes / exons can be chosen as the target
     observeEvent(input$gb_file, {
       res <- tryCatch({
-        txt <- readLines(input$gb_file$datapath[1], warn = FALSE)
-        g <- pr_gb_parse(txt); g$raw <- paste(txt, collapse = "\n"); g
-      }, error = function(e) { notify(paste("Cannot read the GenBank file:", conditionMessage(e))); NULL })
+        fp <- input$gb_file$datapath[1]
+        if (pr_is_snapgene(fp)) {                                 # SnapGene .dna / .rna: the same record as a GenBank file would give
+          sg <- pr_read_snapgene(fp); nm <- sub("\\.[^.]*$", "", input$gb_file$name[1])
+          ft <- rbind(sg$features, if (nrow(sg$primers)) data.frame(Name = sg$primers$Name, Type = "primer_bind", Start = sg$primers$Start, End = sg$primers$End, Strand = sg$primers$Strand, stringsAsFactors = FALSE))
+          ft$Strand <- ifelse(ft$Strand == "-", "-", "+")
+          pp <- c(sg$parts, lapply(seq_len(if (nrow(sg$primers)) nrow(sg$primers) else 0L), function(i) data.frame(start = sg$primers$Start[i], end = sg$primers$End[i])))
+          list(accession = nm, definition = "", organism = "", seq = sg$seq, raw = "", parts = pp,
+               features = data.frame(Type = ft$Type, Name = ft$Name, Product = "", Start = ft$Start, End = ft$End, Strand = ft$Strand, Length = ft$End - ft$Start + 1L, Parts = 1L, stringsAsFactors = FALSE))
+        } else {
+          txt <- readLines(fp, warn = FALSE)
+          g <- pr_gb_parse(txt); g$raw <- paste(txt, collapse = "\n"); g
+        }
+      }, error = function(e) { notify(paste("Cannot read the GenBank / SnapGene file:", conditionMessage(e))); NULL })
       req(!is.null(res)); rv$gb <- res
-      r <- mk_recs(setNames(res$seq, paste(res$accession, res$definition)), "GenBank file")
+      r <- mk_recs(setNames(res$seq, trimws(paste(res$accession, res$definition))), "GenBank file")
       rv$pool <- if (!is.null(rv$pool)) rbind(rv$pool, r[, names(rv$pool)]) else r
+      an <- tryCatch(pr_read_annot(fp_ann <- input$gb_file$datapath[1], input$gb_file$name[1]), error = function(e) NULL)   # features + primers for the SNP tab
+      if (!is.null(an)) { a <- rv$ann; if (is.null(a)) a <- list(); a[[r$ID[1]]] <- list(features = an$features, primers = an$primers); rv$ann <- a }
       notify(sprintf("GenBank record %s loaded (%d feature(s)).", res$accession, nrow(res$features)), "message", 6)
     })
     output$pool_info <- renderUI({
@@ -611,7 +769,7 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       add_primers(paste0(L$Name, "\t", L$Sequence))
       updateTabsetPanel(session, "pt", selected = "ana")
     })
-    observeEvent(input$pdb_load, {
+    pdb_do <- function() {
       res <- tryCatch({
         tabs <- list()
         if (!is.null(input$pdb_file) && nrow(input$pdb_file) > 0L) tabs[[length(tabs) + 1L]] <- pr_read_primer_table(input$pdb_file$datapath[1], input$pdb_file$name[1])
@@ -625,7 +783,9 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       }, error = function(e) { notify(conditionMessage(e), dur = 15); NULL })
       req(!is.null(res)); rv$pdb <- res
       notify(sprintf("%d primer(s) loaded.", nrow(res)), "message", 6)
-    })
+    }
+    observeEvent(input$pdb_load, pdb_do())
+    observeEvent(input$pdb_file, pdb_do())          # a table that is chosen is listed at once (no need to press Load)
     output$pdb_tbl <- DT::renderDT({
       x <- rv$pdb
       if (is.null(x)) return(DT::datatable(data.frame(Note = "Nothing loaded yet."), rownames = FALSE, options = list(dom = "t")))
@@ -641,6 +801,25 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       cur <- .pr_nz(input$prim_txt, "")
       updateTextAreaInput(session, "prim_txt", value = paste(c(if (nzchar(trimws(cur))) cur, lines), collapse = "\n"))
     }
+    ana_tick <- reactiveVal(0L); pend <- new.env(parent = emptyenv())
+    # a primer file chosen in the Quality tab is listed and analysed at once
+    observeEvent(input$prim_file, {
+      f <- input$prim_file
+      raw <- tryCatch(readLines(f$datapath[1], warn = FALSE), error = function(e) character())
+      first <- if (length(raw)) strsplit(trimws(raw[1]), "[ \t,;]+")[[1]] else character()
+      is_seq <- function(z) grepl("^[ACGTRYSWKMBDHVNUacgtryswkmbdhvnu]{8,}$", z)
+      # a table with a header row (CSV / TSV / XLSX) is read by column name; plain "name sequence" lines and FASTA are read as they are
+      table_file <- tolower(tools::file_ext(f$name[1])) %in% c("xlsx", "xls") || (length(first) > 1L && !any(is_seq(first)) && !startsWith(trimws(raw[1]), ">"))
+      d <- if (table_file) tryCatch(pr_read_primer_table(f$datapath[1], f$name[1]), error = function(e) NULL) else NULL
+      lines <- if (!is.null(d) && nrow(d)) paste0(d$Name, "\t", d$Sequence) else raw
+      lines <- lines[nzchar(trimws(lines))]
+      if (!length(lines)) { notify("No primer found in that file."); return() }
+      updateTextAreaInput(session, "prim_txt", value = paste(lines, collapse = "\n"))
+      notify(sprintf("%d primer(s) loaded from %s.", length(lines), f$name[1]), "message", 6)
+      pend$txt <- paste(lines, collapse = "\n"); ana_tick(isolate(ana_tick()) + 1L)
+    })
+    dcapsServer(input, output, session, rv, prm, notify, add_primers)     # tab "SNP / genotyping" > "RFLP / CAPS / dCAPS"
+    snpServer(input, output, session, rv, prm, notify, add_primers)       # tab "SNP / genotyping" > "ARMS-PCR", "KASP"
 
     # ---------------------------------------------------------------------------------------------- GenBank annotation
     gb_idx <- reactive({
@@ -842,6 +1021,35 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
                                            if (length(t$exons)) paste0("; exons: ", paste(t$exons, collapse = ", ")) else "", if (nzchar(extra)) paste0("; ", extra) else ""))
     })
 
+    # ---- what has been loaded (any file type, any mode): shown at once, before any analysis
+    output$loaded_info <- renderUI({
+      md <- .pr_nz(input$mode, "pcr"); items <- list()
+      if (md %in% c("pcr", "seq")) {
+        if (identical(input$tpl_src, "paste")) items <- c(items, .pr_file_sum(input$tpl_file, input$tpl_txt, "template"))
+        if (identical(input$tpl_src, "gb") && !is.null(input$gb_file)) items <- c(items, .pr_file_sum(input$gb_file, NULL, "GenBank / SnapGene"))
+      } else if (md == "junction") {
+        if (identical(input$tx_src, "paste")) items <- c(items, .pr_file_sum(input$tx_file, input$tx_txt, "mRNA"))
+        else if (!is.null(input$gb_file)) items <- c(items, .pr_file_sum(input$gb_file, NULL, "GenBank / SnapGene"))
+      } else if (md == "degen") {
+        if (identical(input$aln_src, "paste")) items <- c(items, .pr_file_sum(input$aln_file, input$aln_txt, "alignment"))
+      }
+      .pr_file_sum_ui(items)
+    })
+    output$tx_hint <- renderUI({
+      tx <- tryCatch(tx_obj(), error = function(e) conditionMessage(e))
+      if (is.character(tx)) {
+        msg <- if (grepl("^argument|is missing|not TRUE|length", tx) || !nzchar(tx)) "Load or paste the mRNA, then give the exon boundaries." else tx
+        tags$div(class = "alert alert-info py-2", icon("circle-info"), " The sequence is read, but the exon structure is not defined yet. ", msg)
+      } else NULL
+    })
+    for (fid in c("tpl_file", "tx_file", "aln_file", "gb_file")) local({
+      id <- fid
+      observeEvent(input[[id]], {
+        it <- .pr_file_sum(input[[id]], NULL)
+        for (r in it) notify(if (isTRUE(r$ok)) sprintf("File loaded: %s (%s, %d record(s), %s nt)", r$file, r$kind, r$n, paste(format(range(r$len), big.mark = ","), collapse = "-"))
+                             else sprintf("Cannot read %s: %s", r$file, r$msg), if (isTRUE(r$ok)) "message" else "error", 5)
+      }, ignoreInit = TRUE)
+    })
     # ---- mRNA mode: the exons come from the annotation, nothing has to be typed
     output$tx_pick_ui <- renderUI({
       g <- rv$gb
@@ -909,7 +1117,41 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
           }
         }
       }), error = function(e) { notify(conditionMessage(e), dur = 15); NULL })
-      req(!is.null(res)); rv$design <- res
+      req(!is.null(res)); rv$design <- res; rv$design_key <- design_key()      # remember which data this design belongs to
+    })
+    # What the design is made from: the mode and the template (whatever its source: pasted, file, step 1, GenBank record, consensus,
+    # alignment) with the region. New data = another key = the earlier design is removed, so old results cannot be mistaken for new ones.
+    design_key <- reactive({
+      k <- tryCatch(switch(input$mode,
+        # degenerate: look at the alignment source only (aln_in() would align pasted sequences at every keystroke)
+        degen = list(input$aln_src, switch(input$aln_src %||% "pool", paste = list(input$aln_txt, input$aln_file$name, input$aln_file$size),
+                                           pool = rv$aln, trim = tryCatch(aln_trim(), error = function(e) NULL), all = tryCatch(aln_all(), error = function(e) NULL), NULL)),
+        junction = { tx <- tx_obj(); list(tx$seq, tx$exons) },
+        { t <- tpl(); list(t$name, t$seq, t$region) }), error = function(e) NULL)
+      list(input$mode, k)
+    })
+    observe({
+      k <- design_key()
+      isolate({
+        if (!is.null(rv$design)) {
+          if (as.numeric(difftime(Sys.time(), rv$grace, units = "secs")) < 4 || is.null(rv$design_key)) {
+            rv$design_key <- k                                                   # a project was just opened: take its data as the reference
+          } else if (!identical(rv$design_key, k)) {
+            rv$design <- NULL; rv$design_key <- NULL
+            notify("The sequence, the region or the mode changed, so the earlier design was removed. Press Design again.", "message", 7)
+          }
+        }
+      })
+    })
+    # Clear all: results of Design, Quality, Binding and BLAST, and the template typed in step 2 (the sequence list of step 1 stays)
+    observeEvent(input$clear_all, {
+      rv$design <- NULL; rv$design_key <- NULL; rv$prim <- NULL; rv$ana <- NULL; rv$pairs <- NULL; rv$bind <- NULL
+      rv$hits <- NULL; rv$amp <- NULL; rv$bl <- NULL; rv$bl_err <- NULL; rv$gb <- NULL; rv$gb_err <- NULL; rv$spliced <- NULL; rv$tx_sel <- NULL
+      for (i in c("tpl_txt", "tx_txt", "prim_txt", "jn_txt", "aln_txt")) updateTextAreaInput(session, i, value = "")
+      updateNumericInput(session, "tgt_from", value = NA); updateNumericInput(session, "tgt_to", value = NA)
+      updateSelectizeInput(session, "gb_feat", selected = character())
+      for (i in c("tpl_file", "gb_file", "tx_file")) session$sendCustomMessage("sg_reset_file", ns(i))
+      notify("Cleared: the design, quality, binding and BLAST results and the template. The sequence list of step 1 was kept.", "message", 6)
     })
 
     rec_rng <- function(win, a, b) { x <- pr_rec_pos(win, a); y <- pr_rec_pos(win, b); cbind(pmin(x, y), pmax(x, y)) }
@@ -928,7 +1170,8 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
         o <- data.frame(`#` = seq_len(nrow(x)), `Forward 5'->3'` = x$F_seq, `F deg` = x$F_deg, `F Tm` = round(x$F_tm, 1), `F Tm range` = x$F_tm_range, `F GC %` = round(x$F_gc),
                         `Reverse 5'->3'` = x$R_seq, `R deg` = x$R_deg, `R Tm` = round(x$R_tm, 1), `R Tm range` = x$R_tm_range, `R GC %` = round(x$R_gc),
                         `Product (median)` = round(x$product), `Product range` = x$prod_range, `Sequences covered` = paste0(round(100 * x$both_cov), "%"),
-                        `dTm` = round(x$dTm, 1), `Hetero-dimer dG` = round(x$heterodimer, 1), `F col` = x$F_col, `R col (end)` = x$R_end_col,
+                        `dTm` = round(x$dTm, 1), `Ta (C)` = mx_ta_pair(x$F_tm, x$R_tm, ta_mode_now(), ta_delta_now())$Ta,
+                        `Hetero-dimer dG` = round(x$heterodimer, 1), `F col` = x$F_col, `R col (end)` = x$R_end_col,
                         check.names = FALSE, stringsAsFactors = FALSE)
         if ("Probe" %in% names(x)) {
           o$Probe <- ifelse(is.na(x$Probe), "none found", x$Probe); o$`Probe Tm` <- round(x$Probe_Tm, 1); o$`Probe col` <- x$Probe_col
@@ -939,7 +1182,8 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       fr <- rec_rng(w, x$F_start, x$F_end); rr <- rec_rng(w, x$R_start, x$R_end)
       o <- data.frame(`#` = seq_len(nrow(x)), `Forward 5'->3'` = x$F_seq, `F strand` = fs, `F start` = fr[, 1], `F end` = fr[, 2], `F Tm` = round(x$F_tm, 1), `F GC %` = round(x$F_gc),
                       `Reverse 5'->3'` = x$R_seq, `R strand` = rs, `R start` = rr[, 1], `R end` = rr[, 2], `R Tm` = round(x$R_tm, 1), `R GC %` = round(x$R_gc),
-                      Product = x$product, dTm = round(x$dTm, 1), `Hetero-dimer dG` = round(x$heterodimer, 1), Penalty = round(x$penalty, 2),
+                      Product = x$product, dTm = round(x$dTm, 1), `Ta (C)` = mx_ta_pair(x$F_tm, x$R_tm, ta_mode_now(), ta_delta_now())$Ta,
+                      `Hetero-dimer dG` = round(x$heterodimer, 1), Penalty = round(x$penalty, 2),
                       check.names = FALSE, stringsAsFactors = FALSE)
       if (d$mode == "junction") {
         o$`Junction (exons)` <- x$junc_label; o$`F exon(s)` <- x$exons_F; o$`R exon(s)` <- x$exons_R; o$`Product exons` <- x$exons_prod; o$Type <- x$type
@@ -961,6 +1205,9 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
                           nrow(design_disp()), .pr_nz(input$probe_delta, 8)), "there is no 18-30 nt window with 5' base not G and GC 30-80 % in the region between these primers. Try another primer pair (the probe is searched for the first 10 pairs), a wider product size, or a different 'Probe Tm above the primers'."))
       if (ok && d$mode == "degen" && "Probe_note" %in% names(d$pairs) && any(!is.na(d$pairs$Probe_note) & d$pairs$Probe_note != "strict"))
         return(tags$div(class = "alert alert-info", sprintf("%d result(s). For some pairs the probe needed relaxed criteria (see 'Probe criteria' and 'Probe coverage' in the table).", nrow(design_disp()))))
+      if (ok && d$mode != "seq") return(tagList(tags$p(class = "text-success", sprintf("%d result(s).", nrow(design_disp()))),
+        tags$p(class = "text-muted small", sprintf("Ta (C) = lowest primer Tm minus %s C. Use it for a single reaction: no temperature gradient is needed when the two Tm values are within 3 C of each other (dTm). For several targets in one tube use the tab Multiplex panel.",
+                 if (isTRUE(input$probe)) "1" else format(.pr_nz(input$ta_delta, 5))))))
       if (ok) return(tags$p(class = "text-success", sprintf("%d result(s).", nrow(design_disp()))))
       tags$div(class = "alert alert-warning",
                if (d$mode == "seq") "No sequencing primer fits. Relax the Tm / GC limits or the read settings."
@@ -1078,9 +1325,73 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
               helpText("Lavender = forward (left) primer, yellow = reverse (right) primer (their footprint on the template), green = probe. Numbers = position of the first base of each line; 50 bases per line in blocks of 10.",
                        if (identical(d$mode, "junction")) " A purple bar after a base = the end of an exon (exon-exon junction); a primer crossing a bar spans two exons."))
     }
+    # the loaded record(s), drawn in the same sequence viewer as the Open menu (any file type, any mode)
+    loaded_recs <- reactive({
+      md <- .pr_nz(input$mode, "pcr"); recs <- list()
+      from_file <- function(file, txt) {
+        if (!is.null(file) && nrow(file) > 0L) {
+          fp <- file$datapath[1]; nm <- file$name[1]
+          an <- tryCatch(pr_read_annot(fp, nm), error = function(e) NULL)
+          if (!is.null(an)) return(list(list(name = an$name, seq = .pr_clean(an$seq), ft = an$features, pr = an$primers, circ = isTRUE(an$circular))))
+        }
+        x <- tryCatch(pr_parse_fasta(.pr_read_txt(txt, file)), error = function(e) character())
+        lapply(seq_along(x), function(k) list(name = .pr_nz(names(x)[k], paste("sequence", k)), seq = .pr_clean(gsub("[-. ]", "", x[k])), ft = NULL, pr = NULL, circ = FALSE))
+      }
+      if (md == "degen") { if (identical(input$aln_src, "paste")) recs <- from_file(input$aln_file, input$aln_txt) }
+      else if (md == "junction" && identical(input$tx_src, "paste")) recs <- from_file(input$tx_file, input$tx_txt)
+      else if (md != "junction" && identical(input$tpl_src, "paste")) recs <- from_file(input$tpl_file, input$tpl_txt)
+      else if (md != "junction" && identical(input$tpl_src, "pool")) {
+        pl <- rv$pool; i <- suppressWarnings(as.integer(input$tpl_pick))
+        if (!is.null(pl) && length(i) == 1L && !is.na(i) && i <= nrow(pl)) recs <- list(list(name = pl$ID[i], seq = .pr_clean(pl$Sequence[i]), ft = NULL, pr = NULL, circ = FALSE))
+      } else {
+        recs <- if (!is.null(input$gb_file)) from_file(input$gb_file, NULL) else list()
+        g <- rv$gb
+        if (!length(recs) && !is.null(g) && nzchar(.pr_nz(g$seq, ""))) recs <- list(list(name = trimws(paste(g$accession, g$definition)), seq = .pr_clean(g$seq), ft = NULL, pr = NULL, circ = FALSE))
+      }
+      Filter(function(r) nzchar(r$seq), recs)
+    })
+    .pr_gb_view <- function(r) {
+      L <- nchar(r$seq); nm <- gsub("[^A-Za-z0-9_.-]", "_", substr(r$name, 1, 24)); if (!nzchar(nm)) nm <- "seq"
+      one <- function(type, a, b, st, lab) {
+        a <- max(1L, as.integer(a)); b <- min(L, as.integer(b)); if (is.na(a) || is.na(b) || b < a) return(character())
+        lc <- if (identical(st, "-")) sprintf("complement(%d..%d)", a, b) else sprintf("%d..%d", a, b)
+        c(sprintf("     %-16s%s", substr(gsub("[^A-Za-z0-9_']", "_", type), 1, 15), lc), sprintf("                     /label=\"%s\"", gsub("\"", "'", lab)))
+      }
+      f <- character()
+      if (!is.null(r$ft) && nrow(r$ft)) for (k in seq_len(nrow(r$ft))) f <- c(f, one(r$ft$Type[k], r$ft$Start[k], r$ft$End[k], r$ft$Strand[k], .pr_nz(r$ft$Name[k], r$ft$Type[k])))
+      if (!is.null(r$pr) && nrow(r$pr)) for (k in seq_len(nrow(r$pr))) f <- c(f, one("primer_bind", r$pr$Start[k], r$pr$End[k], r$pr$Strand[k], .pr_nz(r$pr$Name[k], "primer")))
+      body <- tolower(r$seq); st <- seq(1L, L, by = 60L)
+      ori <- vapply(st, function(i) { e <- min(L, i + 59L); k <- seq(i, e, 10L); sprintf("%9d %s", i, paste(substring(body, k, pmin(k + 9L, e)), collapse = " ")) }, "")
+      paste(c(sprintf("LOCUS       %s %11d bp    DNA     %s   UNK %s", nm, L, if (isTRUE(r$circ)) "circular" else "linear", toupper(format(Sys.Date(), "%d-%b-%Y"))),
+              "FEATURES             Location/Qualifiers", sprintf("     source          1..%d", L), f, "ORIGIN", ori, "//"), collapse = "\n")
+    }
+    sv_n <- 0L
+    sv_rec <- reactive({
+      rs <- loaded_recs(); if (!length(rs)) return(NULL)
+      k <- suppressWarnings(as.integer(input$sv_rec)); if (length(k) != 1L || is.na(k) || k < 1L || k > length(rs)) k <- 1L
+      rs[[k]]
+    })
+    output$sv_pick <- renderUI({
+      rs <- loaded_recs(); if (length(rs) < 2L) return(NULL)
+      selectInput(ns("sv_rec"), sprintf("Record to view (%d records loaded)", length(rs)),
+                  setNames(seq_along(rs), vapply(rs, function(r) sprintf("%s (%s nt)", substr(r$name, 1, 70), format(nchar(r$seq), big.mark = ",")), "")), width = "100%")
+    })
+    output$sv_hint <- renderUI({
+      r <- sv_rec()
+      if (is.null(r)) return(helpText("The loaded sequence is drawn here as soon as a file (FASTA, GenBank, SnapGene) is uploaded or a sequence is pasted: map, sequence, enzymes, features and primers, as in Open."))
+      NULL
+    })
+    observe({
+      input$pt; r <- sv_rec()
+      session$sendCustomMessage("dc_toggle", list(id = ns("tpl_sv"), show = !is.null(r)))
+      if (is.null(r) || !identical(input$pt, "design")) return()
+      sv_n <<- sv_n + 1L
+      session$sendCustomMessage("dc_sv_load", list(id = ns("tpl_sv"), mark = "", key = paste0("tpl", sv_n), name = paste0(r$name, ".gb"),
+        b64 = jsonlite::base64_enc(charToRaw(.pr_gb_view(r))), a = 0L, b = 0L))
+    })
     output$seq_view <- renderUI({
       d <- rv$design; dr <- tryCatch(detail_rows(), error = function(e) NULL)
-      req(d, dr)
+      if (is.null(d) || is.null(dr)) return(NULL)
       seq_view_ui(sel_row())
     })
     map_plot <- function(i, zoom = isTRUE(input$map_zoom)) {
@@ -1241,6 +1552,7 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       if (!is.list(x) || !identical(x$app, "SangeRly primer project")) { notify("That file is not a SangeRly primer project."); return() }
       for (n in names(x$settings)) session$sendInputMessage(n, list(value = x$settings[[n]]))
       if (!is.null(x$prim_txt)) updateTextAreaInput(session, "prim_txt", value = x$prim_txt)
+      rv$grace <- Sys.time(); rv$design_key <- NULL
       rv$design <- x$design; rv$prim <- x$prim; rv$ana <- x$ana; rv$pairs <- x$pairs; rv$bind <- x$bind; rv$pool <- x$pool; rv$aln <- NULL
       notify(sprintf("Primer project opened (saved %s).", format(x$saved, "%Y-%m-%d %H:%M")), "message", 6)
       if (!is.null(x$design)) updateTabsetPanel(session, "pt", selected = "design")
@@ -1307,12 +1619,14 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       })
 
     # ---------------------------------------------------------------------------------------------- 3. quality
-    observeEvent(input$ana_go, {
-      prim <- pr_parse_primers(input$prim_txt)
+    # ana_tick: raised when a primer file was loaded, so the analysis starts at once (pend$txt = the text of the file; the text box echoes it later)
+    observeEvent(list(input$ana_go, ana_tick()), ignoreInit = TRUE, {
+      txt <- if (!is.null(pend$txt)) pend$txt else input$prim_txt; pend$txt <- NULL
+      prim <- pr_parse_primers(txt)
       if (is.null(prim) || !nrow(prim)) { notify("Type or paste at least one primer (8 nt or longer)."); return() }
       p <- prm()
       res <- tryCatch(withProgress(message = "Analysing ...", value = 0.4, {
-        list(ana = pr_analyse(prim, p), pairs = pr_pair_table(prim, p))
+        list(ana = pr_analyse(prim, p), pairs = pr_pair_table(prim, p, .pr_nz(input$ta_delta, 5)))
       }), error = function(e) { notify(conditionMessage(e)); NULL })
       req(!is.null(res))
       rv$prim <- prim; rv$ana <- res$ana; rv$pairs <- res$pairs; rv$bind <- NULL
@@ -1341,7 +1655,13 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
       if (is.null(rv$ana)) return(helpText("Paste primers on the left (or send them from Design / the primer list), then press Analyse."))
       v <- table(factor(rv$ana$Verdict, c("OK", "CHECK", "FAIL")))
       np <- sum(rv$ana$Role == "Probe")
-      tags$p(sprintf("%d primer(s)%s: %d OK, %d to check, %d fail.", nrow(rv$ana) - np, if (np) sprintf(" and %d probe(s)", np) else "", v[["OK"]], v[["CHECK"]], v[["FAIL"]]))
+      pt <- rv$ana[rv$ana$Role == "Primer", , drop = FALSE]; tmp <- pt$`Tm (C)`; ta_txt <- NULL
+      if (length(tmp)) {
+        dl <- .pr_nz(input$ta_delta, 5); sp <- max(tmp) - min(tmp); ta1 <- mx_ta_suggest(tmp, "conv", dl)
+        ta_txt <- tags$p(tags$b("Annealing temperature: "), sprintf("Tm of the primers %.1f to %.1f C (spread %.1f C). One Ta for all of them: %.1f C (lowest Tm minus %s C).", min(tmp), max(tmp), sp, ta1, format(dl)),
+                         if (sp > 5) tags$span(style = "color:#b2182b", " The Tm values are far apart: one Ta is only a compromise. Choose primers with Tm within 3 C, or use the tab Multiplex panel."))
+      }
+      tagList(tags$p(sprintf("%d primer(s)%s: %d OK, %d to check, %d fail.", nrow(rv$ana) - np, if (np) sprintf(" and %d probe(s)", np) else "", v[["OK"]], v[["CHECK"]], v[["FAIL"]])), ta_txt)
     })
     output$ana_tbl <- DT::renderDT({
       x <- rv$ana; req(x)
@@ -1471,6 +1791,59 @@ primerServer <- function(id, consensus = reactive(NULL), aln_trim = reactive(NUL
         updateRadioButtons(session, "tpl_src", selected = "cons")
       }
     }
-    list(designed = reactive(rv$design), primers = reactive(rv$prim), pool = reactive(rv$pool), use = use_aln)
+    # "Open and view files" sends sequences here (Send to Design / Send to SNP genotyping). They join the list of step 1 (Source "Open"),
+    # are chosen as the template, and the right tab opens. sel = selected bases (1-based): a region for the Design tab, one base = the SNP.
+    from_open <- function(recs, target = "design", cur = 1L, sel = c(0L, 0L), ann = NULL) {
+      recs <- as.data.frame(recs, stringsAsFactors = FALSE)
+      nr <- mk_recs(setNames(recs$seq, recs$id), "Open")
+      p <- rv$pool
+      if (!is.null(p)) p <- p[!(p$Source == "Open" & p$ID %in% nr$ID), , drop = FALSE]
+      rv$pool <- if (!is.null(p) && nrow(p)) rbind(p, nr[, names(p), drop = FALSE]) else nr
+      rv$aln <- NULL
+      pick <- nr$ID[min(max(1L, as.integer(cur)), nrow(nr))]
+      sel <- suppressWarnings(as.integer(sel)); if (length(sel) != 2L || anyNA(sel)) sel <- c(0L, 0L)
+      if (!is.null(ann)) { a <- rv$ann; if (is.null(a)) a <- list(); a[[pick]] <- ann; rv$ann <- a }      # the features and primers drawn in the viewer go with the sequence
+      sq <- nr$Sequence[match(pick, nr$ID)]
+      session$onFlushed(function() isolate({
+        pl <- rv$pool; idx <- which(pl$ID == pick & pl$Source == "Open")[1]
+        ch <- setNames(seq_len(nrow(pl)), paste0(pl$ID, " ", pl$Species, " (", pl$Length, " nt)"))
+        if (identical(target, "snp")) {
+          updateRadioButtons(session, "dc_src", selected = "pool")
+          updateSelectInput(session, "dc_pick", choices = ch, selected = idx)
+          one <- sel[1] > 0L && sel[1] == sel[2]
+          updateNumericInput(session, "dc_pos", value = if (one) sel[1] else NA_real_)
+          updateTextInput(session, "dc_wt", value = if (one) substr(sq, sel[1], sel[1]) else "")
+          updateTextInput(session, "dc_mut", value = "")
+          updateTabsetPanel(session, "pt", selected = "snp"); updateTabsetPanel(session, "snp_t", selected = "dcaps")
+        } else {
+          if (!(input$mode %in% c("pcr", "seq"))) updateRadioButtons(session, "mode", selected = "pcr")
+          updateRadioButtons(session, "tpl_src", selected = "pool")
+          updateSelectInput(session, "tpl_pick", choices = ch, selected = idx)
+          updateNumericInput(session, "tgt_from", value = if (sel[1] > 0L) sel[1] else NA_real_)
+          updateNumericInput(session, "tgt_to", value = if (sel[1] > 0L) sel[2] else NA_real_)
+          updateTabsetPanel(session, "pt", selected = "design")
+        }
+      }), once = TRUE)
+      invisible(TRUE)
+    }
+
+    # Multiplex / Pooler: the oligos of the Quality list, the template of the Design tab
+    pooler_oligos <- reactive({
+      q <- tryCatch(pr_parse_primers(input$prim_txt), error = function(e) NULL)
+      if (is.null(q) || !nrow(q)) return(data.frame(name = character(), seq = character(), stringsAsFactors = FALSE))
+      data.frame(name = q$Name, seq = toupper(q$Sequence), stringsAsFactors = FALSE)
+    })
+    pooler_tpl <- reactive(tryCatch(tpl()$seq, error = function(e) ""))
+    panel <- multiplexPanelServer("panel", prm = prm, external_oligos = pooler_oligos)
+    tiling <- tilingServer("tiling", prm = prm, notify = notify, add_primers = add_primers)
+    to_check <- reactiveVal(NULL)                                   # oligos sent to "Check / mix oligos" (from the panel or from the tiling design)
+    observeEvent(panel$to_pooler(), to_check(panel$to_pooler()), ignoreInit = TRUE)
+    observeEvent(tiling$to_pooler(), to_check(tiling$to_pooler()), ignoreInit = TRUE)
+    pooler_send <- primerPoolerServer("pooler", external_oligos = pooler_oligos, external_template = pooler_tpl, incoming = to_check)
+    observeEvent(to_check(), { updateTabsetPanel(session, "pt", selected = "pooler"); updateTabsetPanel(session, "tl_t", selected = "check") }, ignoreInit = TRUE)
+    # in silico PCR receives whatever was sent last: from the Pooler or from the Multiplex panel
+    ipcr_any <- reactive({ a <- pooler_send(); b <- panel$to_ipcr(); if (is.null(a)) b else if (is.null(b)) a else if (isTRUE(b$t >= a$t)) b else a })
+
+    list(to_ipcr = ipcr_any, designed = reactive(rv$design), primers = reactive(rv$prim), pool = reactive(rv$pool), use = use_aln, from_open = from_open)
   })
 }

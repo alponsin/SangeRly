@@ -15,6 +15,12 @@
            Alt+Up / Alt+Down = move the selected sequences up / down
            "=" = copy the reference sequence's bases onto the selected bases (set the reference first)
    The keys work without clicking the sequence area first (after a click anywhere inside the editor).
+   Wrap  : the \"Wrap\" box: No wrap (one long line, scroll sideways) or Auto wrap (blocks that fit the width, like CLC).
+   Annotations: select bases (or columns), right-click > Set as primer (+/-), probe (+/-) or feature. They are drawn above the
+           sequences (outlined arrows for primers and probes, filled bars for features); right-click one to edit or delete it.
+   Copy  : select bases / columns / names, then Ctrl+C (one sequence: its bases; several: FASTA) or right-click > Copy, Copy as FASTA.
+   Saving: every edit (bases, columns, order, names, primers / probes / features) is sent to SangeRly by itself about a second after the
+           last change, so Save, the downloads and the other tabs always use what is on the screen.
    Removed columns are NOT lost: they are only left out of the result and can be restored.
    Talks to Shiny through the custom message  msaed_load  and the input  <id>_state  (Apply edits).
    ========================================================================== */
@@ -22,7 +28,7 @@
   "use strict";
 
   var GAP = 45;                       // "-"
-  var LW = 170, RULER_H = 20, CONS_H = 22, BAR_H = 34, ROW_H = 20;
+  var LW = 170, LW_USER = false, RULER_H = 20, CONS_H = 22, BAR_H = 34, ROW_H = 20, ANN_H = 19;
   var MAX_UNDO = 40;
 
   function arr(x) { return Array.isArray(x) ? x : (x === null || x === undefined ? [] : [x]); }
@@ -271,6 +277,7 @@
     this.ro = root.getAttribute("data-readonly") === "1";            // read-only view
     this.auto = root.getAttribute("data-auto") === "1";              // every edit is applied at once (trimmed result)
     this.refName = null; this.delMode = "col"; this.marks = null;
+    this.anns = []; this.annLay = []; this.annLanes = 0; this.annH = 0; this.annTarget = null; this.wrapMode = false; this.bpr = 60; this.blockH = 100;
     var dm = root.querySelector(".msaed-delmode");
     if (dm) { this.delMode = dm.value || "col"; dm.addEventListener("change", function () { self.delMode = dm.value; self.scroll.focus(); }); }
     root.addEventListener("mousedown", function () { ACTIVE = self; }, true);
@@ -291,6 +298,8 @@
 
     var z = root.querySelector(".msaed-zoom");
     if (z) { this.cw = +z.value || 12; z.addEventListener("input", function () { self.cw = +z.value; self.layout(); }); }
+    var wp = root.querySelector(".msaed-wrapmode");
+    if (wp) { this.wrapMode = wp.value === "auto"; this.setHead(); wp.addEventListener("change", function () { self.setWrap(wp.value === "auto"); self.scroll.focus(); }); }
     var sr = root.querySelector(".msaed-showrm");
     if (sr) { this.showRm = sr.checked; sr.addEventListener("change", function () { self.showRm = sr.checked; self.sel = null; self.rebuildCols(); self.layout(); }); }
     var dt = root.querySelector(".msaed-dots");
@@ -310,6 +319,11 @@
       self.layout();
     }, { passive: false });
     this.canvas.addEventListener("mousedown", function (e) { self.onDown(e); });
+    this.canvas.addEventListener("mousemove", function (e) {          // the right edge of the names panel can be dragged to make it wider or narrower
+      if (self.drag || self.hand || !self.model) return;
+      var x = e.clientX - self.canvas.getBoundingClientRect().left;
+      self.canvas.style.cursor = Math.abs(x - LW) <= 4 ? "col-resize" : "";
+    });
     this.canvas.addEventListener("dblclick", function (e) { self.onDbl(e); });
     this.canvas.addEventListener("contextmenu", function (e) { self.onMenu(e); });
     window.addEventListener("mousemove", function (e) { if (self.drag) self.onMove(e); });
@@ -324,7 +338,8 @@
 
   Editor.prototype.setHead = function () {
     this.bar = this.barMode === "none" ? 0 : BAR_H;
-    this.head = this.bar + RULER_H + CONS_H;
+    this.annH = this.annLanes ? this.annLanes * ANN_H + 4 : 0;
+    this.head = this.wrapMode ? 0 : this.bar + RULER_H + CONS_H + this.annH;
   };
 
   Editor.prototype.clear = function () {
@@ -341,16 +356,57 @@
     this.scroll.style.display = "none";
   };
 
+  // The name column is as wide as the longest name needs (170-420 px) unless the user dragged its edge; a name that is still too long
+  // is shortened in the MIDDLE (the start and the end of a name are the parts that differ between sequences), never cut at the start.
+  function fitNames(names) {
+    if (LW_USER) return;
+    var mx = 0; for (var i = 0; i < names.length; i++) if (names[i].length > mx) mx = names[i].length;
+    LW = clamp(Math.ceil(mx * 7.2) + 14 + 40, 170, 480);
+  }
+  function shortName(nm) {
+    var maxc = Math.floor((LW - 14 - 36) / 7.2);
+    if (nm.length <= maxc) return nm;
+    var tail = Math.ceil((maxc - 1) * 0.55), head = maxc - 1 - tail;
+    return nm.substring(0, head) + "\u2026" + nm.substring(nm.length - tail);
+  }
   Editor.prototype.setData = function (m) {
     var names = arr(m.names).map(String), seqs = arr(m.seqs).map(String);
     var keep = typeof m.keep === "string" ? m.keep : (Array.isArray(m.keep) && m.keep.length ? String(m.keep[0]) : null);
+    var prevNc = this.model ? this.model.nc : -1;
     this.model = new Model(names, seqs, keep);
+    fitNames(names);
+    if (m.anns !== undefined) this.anns = this.cleanAnns(m.anns);
+    else if (prevNc !== this.model.nc) this.anns = [];
+    this.seenSig = this.savedSig = this.model.rev + "#" + this.annSig();
     this.sel = null; this.msg = ""; this.marks = null;
     this.statCache = null; this.ovCache = null;
     this.empty.style.display = "none"; this.scroll.style.display = "block";
-    if (this.ovBox) this.ovBox.style.display = "block";
+    if (this.ovBox) this.ovBox.style.display = this.wrapMode ? "none" : "block";
     this.rebuildCols(); this.scroll.scrollLeft = 0; this.scroll.scrollTop = 0;
     this.layout();
+  };
+
+  // annotations coming from R: numbers as numbers, chars as an object (an empty R list arrives as [])
+  Editor.prototype.cleanAnns = function (a) {
+    var out = [];
+    arr(a).forEach(function (x) {
+      if (!x || x.c0 === undefined || x.c1 === undefined) return;
+      var ch = x.chars; if (!ch || Array.isArray(ch) || typeof ch !== "object") ch = {};
+      out.push({ kind: String(x.kind || "feature"), name: String(x.name === undefined ? "" : x.name), color: String(x.color || "#3b82f6"),
+                 strand: +x.strand || 0, c0: +x.c0, c1: +x.c1, chars: ch, seq: x.seq === undefined || x.seq === null ? "" : String(x.seq),
+                 row: x.row === undefined || x.row === null ? null : String(x.row) });
+    });
+    return out;
+  };
+  Editor.prototype.annSig = function () {
+    return this.anns.map(function (a) { return [a.kind, a.name, a.color, a.strand, a.c0, a.c1].join("|"); }).join(";");
+  };
+  // called by a timer: when nothing changed for one tick and the screen differs from what R has, send it
+  Editor.prototype.tick = function () {
+    if (!this.model || this.ro || !this.root.isConnected) return;
+    var cur = this.model.rev + "#" + this.annSig();
+    if (cur === this.seenSig && cur !== this.savedSig) this.commit(true);
+    this.seenSig = cur;
   };
 
   Editor.prototype.rebuildCols = function () {
@@ -361,12 +417,29 @@
 
   Editor.prototype.layout = function () {
     if (!this.model) return;
-    var m = this.model, HEAD = this.head;
-    this.spacer.style.width = (LW + this.cols.length * this.cw + 20) + "px";
-    this.spacer.style.height = (HEAD + m.rows.length * ROW_H + 20) + "px";
+    var m = this.model;
+    this.buildAnn(); this.setHead();
+    if (this.wrapMode) {                      // Auto wrap: blocks of bpr columns, one under the other
+      this.bpr = Math.max(10, Math.floor((this.scroll.clientWidth - LW - 24) / this.cw));
+      this.blockH = RULER_H + this.annH + m.rows.length * ROW_H + CONS_H + 18;
+      var nb = Math.max(1, Math.ceil(this.cols.length / this.bpr));
+      this.spacer.style.width = "1px"; this.spacer.style.height = (nb * this.blockH + 10) + "px";
+    } else {
+      this.spacer.style.width = (LW + this.cols.length * this.cw + 20) + "px";
+      this.spacer.style.height = (this.head + m.rows.length * ROW_H + 20) + "px";
+    }
     this.sizeCanvas();
     this.sizeOv();
     this.updateInfo();
+    this.schedule();
+  };
+  // No wrap <-> Auto wrap; the view stays at about the same place of the alignment
+  Editor.prototype.setWrap = function (on) {
+    on = !!on; if (on === this.wrapMode) return;
+    var sc = this.scroll, ci;
+    if (on) { ci = Math.floor(sc.scrollLeft / this.cw); this.wrapMode = true; this.layout(); sc.scrollLeft = 0; sc.scrollTop = Math.floor(ci / this.bpr) * this.blockH; }
+    else { ci = Math.floor(sc.scrollTop / (this.blockH || 1)) * (this.bpr || 1); this.wrapMode = false; this.layout(); sc.scrollTop = 0; sc.scrollLeft = ci * this.cw; }
+    if (this.ovBox) this.ovBox.style.display = this.model && !this.wrapMode ? "block" : "none";
     this.schedule();
   };
   Editor.prototype.sizeOv = function () {
@@ -409,21 +482,42 @@
     var out = []; for (var c = n.c0; c <= n.c1; c++) out.push(this.cols[c]); return out;
   };
   Editor.prototype.hit = function (e) {
+    if (this.wrapMode) return this.hitWrap(e);
     var HEAD = this.head;
     var rect = this.canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top;
     var sx = this.scroll.scrollLeft, sy = this.scroll.scrollTop, nr = this.model.rows.length, nc = this.cols.length;
     var ci = clamp(Math.floor((x - LW + sx) / this.cw), 0, Math.max(0, nc - 1));
     var r = clamp(Math.floor((y - HEAD + sy) / ROW_H), 0, Math.max(0, nr - 1));
     if (y < HEAD && x < LW) return { type: "all" };
+    if (y < HEAD && this.annLanes && y >= HEAD - this.annH) { var an = this.annAt(y - (HEAD - this.annH), ci); if (an) return { type: "ann", ann: an, ci: ci }; }
     if (y < HEAD) return { type: "col", ci: ci };
     if (x < LW) return { type: "row", r: r };
     return { type: "cell", r: r, ci: ci };
   };
 
+  Editor.prototype.hitWrap = function (e) {
+    var rect = this.canvas.getBoundingClientRect(), x = e.clientX - rect.left, y = e.clientY - rect.top + this.scroll.scrollTop;
+    var nr = this.model.rows.length, nc = this.cols.length, bh = this.blockH, bpr = this.bpr;
+    var b = clamp(Math.floor(y / bh), 0, Math.max(0, Math.ceil(nc / bpr) - 1)), yy = y - b * bh, yRows = RULER_H + this.annH;
+    var ci = clamp(b * bpr + Math.floor((x - LW) / this.cw), b * bpr, Math.max(b * bpr, Math.min(nc - 1, b * bpr + bpr - 1)));
+    if (x < LW) { if (yy < yRows) return { type: "all" }; var r0 = Math.floor((yy - yRows) / ROW_H); return r0 >= nr ? { type: "all" } : { type: "row", r: r0 }; }
+    if (yy < RULER_H) return { type: "col", ci: ci };
+    if (yy < yRows) { var an = this.annAt(yy - RULER_H, ci); return an ? { type: "ann", ann: an, ci: ci } : { type: "col", ci: ci }; }
+    var r = Math.floor((yy - yRows) / ROW_H);
+    return r >= nr ? { type: "col", ci: ci } : { type: "cell", r: r, ci: ci };
+  };
+  Editor.prototype.annAt = function (yRel, ci) {
+    var lane = Math.floor((yRel - 1) / ANN_H);
+    for (var k = 0; k < this.annLay.length; k++) { var it = this.annLay[k]; if (it.lane === lane && ci >= it.i0 && ci <= it.i1) return it.ann; }
+    return null;
+  };
   Editor.prototype.onDown = function (e) {
     if (!this.model || (e.button !== 0 && e.button !== 1)) return;
     var nr = this.model.rows.length, nc = this.cols.length;
     if (!nr || !nc) return;
+    if (e.button === 0 && !this.hand && Math.abs(e.clientX - this.canvas.getBoundingClientRect().left - LW) <= 4) {
+      this.drag = "lw"; this.lwx0 = e.clientX; this.lw0 = LW; this.scroll.focus(); e.preventDefault(); return;
+    }
     if (e.button === 1 || this.hand || e.altKey) {       // hand tool: hold the mouse button and drag to move the alignment
       this.scroll.focus();
       this.pan = { x: e.clientX, y: e.clientY, l: this.scroll.scrollLeft, t: this.scroll.scrollTop };
@@ -431,6 +525,10 @@
     }
     var h = this.hit(e), s = this.sel;
     this.scroll.focus();
+    if (h.type === "ann") {                                   // a click on an annotation selects the columns it covers
+      var ai = this.annIdx(h.ann); this.sel = { mode: "cols", ar: 0, er: nr - 1, ac: ai.i0, ec: ai.i1 }; this.drag = null;
+      e.preventDefault(); this.updateInfo(); this.schedule(); return;
+    }
     if (h.type === "all") { this.sel = { mode: "cells", ar: 0, er: nr - 1, ac: 0, ec: nc - 1 }; this.drag = null; }
     else if (h.type === "cell") {
       if (e.shiftKey && s && s.mode === "cells") { s.er = h.r; s.ec = h.ci; }
@@ -442,7 +540,7 @@
       this.drag = "cols";
     } else {
       var n0 = this.norm();
-      if (!this.ro && !e.shiftKey && s && s.mode === "rows" && n0 && h.r >= n0.r0 && h.r <= n0.r1) {
+      if (!this.ro && !this.wrapMode && !e.shiftKey && s && s.mode === "rows" && n0 && h.r >= n0.r0 && h.r <= n0.r1) {
         // a name that is already selected: dragging it moves the selected sequences
         this.drag = "rowmove";
         this.mv = { r0: n0.r0, r1: n0.r1, y0: e.clientY, moved: false, at: null, hitr: h.r };
@@ -457,6 +555,7 @@
   };
   Editor.prototype.onUp = function () {
     var d = this.drag; this.drag = null;
+    if (d === "lw") { this.canvas.style.cursor = ""; return; }
     if (d === "pan") { this.pan = null; this.canvas.style.cursor = this.hand ? "grab" : ""; return; }
     if (d === "rowmove" && this.mv) {
       var mv = this.mv; this.mv = null;
@@ -476,6 +575,7 @@
     this.afterEdit(false);
   };
   Editor.prototype.onMove = function (e) {
+    if (this.drag === "lw") { LW = clamp(this.lw0 + e.clientX - this.lwx0, 120, 600); LW_USER = true; this.layout(); return; }
     if (this.drag === "pan" && this.pan) {
       this.scroll.scrollLeft = this.pan.l - (e.clientX - this.pan.x);
       this.scroll.scrollTop = this.pan.t - (e.clientY - this.pan.y);
@@ -531,6 +631,12 @@
   };
   Editor.prototype.ensureVisible = function (r, ci) {
     var sc = this.scroll, x = ci * this.cw, y = r * ROW_H, HEAD = this.head;
+    if (this.wrapMode) {
+      var y0 = Math.floor(ci / this.bpr) * this.blockH + RULER_H + this.annH + r * ROW_H;
+      if (y0 < sc.scrollTop) sc.scrollTop = Math.max(0, y0 - RULER_H - this.annH - 4);
+      else if (y0 + ROW_H > sc.scrollTop + this.H) sc.scrollTop = y0 + ROW_H - this.H + 6;
+      return;
+    }
     if (x < sc.scrollLeft) sc.scrollLeft = x;
     else if (x + this.cw > sc.scrollLeft + this.W - LW) sc.scrollLeft = x + this.cw - (this.W - LW);
     if (y < sc.scrollTop) sc.scrollTop = y;
@@ -544,20 +650,24 @@
     var a = this.cols.indexOf(c0), b = this.cols.indexOf(c1);
     if (a < 0 || b < 0) { this.say("That hit lies in removed columns (show the removed columns to see it)."); this.updateInfo(); return; }
     this.sel = { mode: "cells", ar: r, er: r, ac: Math.min(a, b), ec: Math.max(a, b) };
-    this.scroll.scrollLeft = Math.max(0, a * this.cw - (this.W - LW) / 2);
-    this.scroll.scrollTop = Math.max(0, r * ROW_H - (this.H - this.head) / 2);
+    if (this.wrapMode) this.scroll.scrollTop = Math.max(0, Math.floor(a / this.bpr) * this.blockH + RULER_H + this.annH + r * ROW_H - this.H / 2);
+    else {
+      this.scroll.scrollLeft = Math.max(0, a * this.cw - (this.W - LW) / 2);
+      this.scroll.scrollTop = Math.max(0, r * ROW_H - (this.H - this.head) / 2);
+    }
     this.updateInfo(); this.schedule();
   };
   Editor.prototype.onKey = function (e) {
     if (!this.model) return;
     var k = e.key, handled = true, ctrl = e.ctrlKey || e.metaKey;
-    if (this.ro && !(k.indexOf("Arrow") === 0 || k === "Escape" || (ctrl && (k === "a" || k === "A")))) return;
+    if (this.ro && !(k.indexOf("Arrow") === 0 || k === "Escape" || (ctrl && (k === "a" || k === "A" || k === "c" || k === "C")))) return;
     if (ctrl && (k === "z" || k === "Z")) this.act(e.shiftKey ? "redo" : "undo");
     else if (ctrl && (k === "y" || k === "Y")) this.act("redo");
     else if (ctrl && (k === "a" || k === "A")) {
       var nr = this.model.rows.length, nc = this.cols.length;
       if (nr && nc) { this.sel = { mode: "cells", ar: 0, er: nr - 1, ac: 0, ec: nc - 1 }; this.updateInfo(); this.schedule(); }
     }
+    else if (ctrl && !e.shiftKey && (k === "c" || k === "C")) this.act("copy");
     else if (e.altKey && !ctrl && (k === "ArrowUp" || k === "ArrowDown")) this.act(k === "ArrowUp" ? "moveup" : "movedown");
     else if (ctrl || e.altKey) handled = false;
     else if (k === "ArrowLeft") this.move(0, -1, e.shiftKey);
@@ -590,6 +700,8 @@
   };
   Editor.prototype.act = function (a) {
     var m = this.model; if (!m) return;
+    if (a.indexOf("ann_") === 0) { this.annAct(a); return; }
+    if (a === "copy" || a === "copyfasta" || a === "copyfasta_ng") { this.copySel(a); return; }
     var n = this.norm(), cols;
     var editing = { copyref: 1, nref: 1, undo: 1, redo: 1, delcols: 1, restore: 1, restoreall: 1, delrows: 1, gap: 1, insgap: 1, shiftdel: 1,
                     "delete": 1, backspace: 1, allgap: 1, commit: 1,
@@ -660,10 +772,70 @@
       this.say(cnt2 + (a === "nref" ? " N replaced by the reference base" : " base(s) copied from the reference") + (n ? "" : " (whole alignment)") + "."); this.afterEdit(false); return;
     }
     if (a === "commit") { this.commit(); return; }
-    if (a === "dl_all") { this.download(m.toFasta("all"), "alignment_edited_all_columns.fasta"); return; }
-    if (a === "dl_kept") { this.download(m.toFasta("kept"), "alignment_edited_kept_columns.fasta"); return; }
-    if (a === "dl_ungapped") { this.download(m.toFasta("ungapped"), "sequences_edited_ungapped.fasta"); return; }
+    if (a === "dl_all") { this.download(this.annFasta("all") + m.toFasta("all"), "alignment_edited_all_columns.fasta"); return; }
+    if (a === "dl_kept") { this.download(this.annFasta("kept") + m.toFasta("kept"), "alignment_edited_kept_columns.fasta"); return; }
+    if (a === "dl_ungapped") { this.download(this.annFasta("ungapped") + m.toFasta("ungapped"), "sequences_edited_ungapped.fasta"); return; }
   };
+  /* ---- copy: the selected bases / columns / sequences to the clipboard --------------------------------------- */
+  function toClipboard(text, done) {
+    function fallback() {
+      var ta = document.createElement("textarea"), ok = false;
+      ta.value = text; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+      document.body.appendChild(ta); ta.select();
+      try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+      ta.remove(); return ok;
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext)
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(fallback()); });
+    else done(fallback());
+  }
+  Editor.prototype.selText = function (fmt) {
+    var n = this.norm(), m = this.model; if (!n || !m) return null;
+    var cols = this.selCols(n), rows = [], r, i, s, a;
+    for (r = n.r0; r <= n.r1; r++) {
+      a = m.rows[r]; s = "";
+      for (i = 0; i < cols.length; i++) s += String.fromCharCode(a[cols[i]]);
+      if (fmt === "copyfasta_ng") s = s.replace(/-/g, "");
+      rows.push([m.names[r], s]);
+    }
+    if (fmt === "copy" && rows.length === 1) return rows[0][1];                // one sequence: just the bases
+    return rows.map(function (x) { return ">" + x[0] + "\n" + x[1]; }).join("\n") + "\n";
+  };
+  Editor.prototype.copySel = function (fmt) {
+    var self = this, t = this.selText(fmt);
+    if (t === null) { this.say("Select something first (bases, columns or sequence names), then copy."); return; }
+    var nb = t.replace(/^>.*$/mg, "").replace(/\s/g, "").length;
+    toClipboard(t, function (ok) {
+      self.say(ok ? "Copied " + nb.toLocaleString() + " characters" + (t.charAt(0) === ">" ? " (FASTA)." : ".")
+                  : "The browser did not allow copying. Use right-click > Copy as FASTA, or download the FASTA.");
+      if (self.scroll) self.scroll.focus();
+    });
+  };
+
+  /* ---- primers and probes as rows of the FASTA files (like F, P, R at the top of an AliView alignment) ------------------
+     Aligned files: the oligo sits under the columns it covers, written as the alignment reads there (a reverse primer is shown as
+     the template strand), gaps everywhere else. Without gaps: the oligo 5'->3' as it is ordered. Untick "Primers / probes as rows" to leave them out. */
+  Editor.prototype.annFasta = function (mode) {
+    var cb = this.root.querySelector(".msaed-annrows"); if (cb && !cb.checked) return "";
+    var m = this.model, out = [];
+    this.anns.forEach(function (a) {
+      if (a.kind !== "primer" && a.kind !== "probe") return;
+      var row = "", c, any = false, ch;
+      if (mode === "ungapped") row = a.seq || "";
+      else {
+        for (c = 0; c < m.nc; c++) {
+          if (mode === "kept" && !m.keep[c]) continue;
+          ch = (c >= a.c0 && c <= a.c1 && a.chars) ? a.chars[c] : undefined;
+          if (ch) { if (a.strand === -1) ch = COMPL[ch] || "N"; any = true; row += ch; } else row += "-";
+        }
+        if (!any) row = "";
+      }
+      if (!row) return;
+      out.push(">" + a.name); for (var i = 0; i < row.length; i += 60) out.push(row.substring(i, i + 60));
+    });
+    return out.length ? out.join("\n") + "\n" : "";
+  };
+
   Editor.prototype.afterEdit = function (relayout) {
     this.rebuildCols();
     var n = this.cols.length;
@@ -679,6 +851,8 @@
   Editor.prototype.commit = function (quiet) {
     if (!this.model || this.ro) return;
     var st = this.model.state(); st.auto = !!quiet;
+    st.anns = JSON.parse(JSON.stringify(this.anns));
+    this.savedSig = this.model.rev + "#" + this.annSig(); this.seenSig = this.savedSig;
     if (window.Shiny && window.Shiny.setInputValue) window.Shiny.setInputValue(this.id + "_state", st, { priority: "event" });
     this.model.savedRev = this.model.rev;
     if (quiet) this.updateInfo(); else this.say("Edits applied: the other tabs and the downloads now use this alignment.");
@@ -820,35 +994,45 @@
     return MENU;
   }
   var MENUS = {
-    row: [["rename", "Rename..."], ["setref", "Set as reference"], ["-"],
+    row: [["copy", "Copy   (Ctrl+C)"], ["copyfasta", "Copy as FASTA"], ["copyfasta_ng", "Copy as FASTA (no gaps)"], ["-"],
+          ["rename", "Rename..."], ["setref", "Set as reference"], ["-"],
           ["moveup", "Move up   (Alt+Up)"], ["movedown", "Move down   (Alt+Down)"], ["movetop", "Move to top"], ["movebottom", "Move to bottom"], ["-"],
           ["delrows", "Delete sequence(s)", 1]],
-    col: [["delcols", "Remove column(s) from the result"], ["restore", "Restore column(s)"], ["-"],
+    col: [["copy", "Copy   (Ctrl+C)"], ["copyfasta", "Copy as FASTA"], ["-"], ["delcols", "Remove column(s) from the result"], ["restore", "Restore column(s)"], ["-"],
           ["insgap", "Insert gap before the column(s)"], ["allgap", "Remove all-gap columns"]],
-    cell: [["gap", "Set to gap (-)"], ["insgap", "Insert gap"], ["shiftdel", "Delete + shift left"], ["copyref", "Copy from reference"], ["-"],
+    cell: [["copy", "Copy   (Ctrl+C)"], ["copyfasta", "Copy as FASTA"], ["copyfasta_ng", "Copy as FASTA (no gaps)"], ["-"], ["gap", "Set to gap (-)"], ["insgap", "Insert gap"], ["shiftdel", "Delete + shift left"], ["copyref", "Copy from reference"], ["-"],
            ["delcols", "Remove these columns from the result"]]
   };
   var COMMON = [["-"], ["undo", "Undo   (Ctrl+Z)"], ["redo", "Redo   (Ctrl+Y)"], ["restoreall", "Restore all columns"], ["-"],
                 ["clearref", "Clear reference"], ["nref", "N -> reference base"], ["-"],
                 ["hand", "Hand tool (drag to move the alignment)"], ["reload", "Reload from the alignment"], ["-"],
-                ["commit", "Apply edits"], ["dl_all", "FASTA (all columns)"], ["dl_kept", "FASTA (kept columns)"], ["dl_ungapped", "FASTA (kept, no gaps)"]];
+                ["commit", "Apply edits"], ["-"], ["ann_dl", "Annotations (TSV)"], ["ann_clear", "Delete all annotations", 1], ["-"], ["dl_all", "FASTA (all columns)"], ["dl_kept", "FASTA (kept columns)"], ["dl_ungapped", "FASTA (kept, no gaps)"]];
+  var ANN_MENU = [["ann_pf", "Set as primer (+)   forward"], ["ann_pr", "Set as primer (\u2212)   reverse"], ["ann_bf", "Set as probe (+)"], ["ann_br", "Set as probe (\u2212)"], ["ann_ft", "Set as feature..."], ["-"]];
   Editor.prototype.onMenu = function (e) {
-    if (!this.model || this.ro) return;
+    if (!this.model) return;
     var nr = this.model.rows.length, nc = this.cols.length; if (!nr || !nc) return;
     var h = this.hit(e);
     e.preventDefault(); ACTIVE = this; this.scroll.focus();
-    var n = this.norm(), inside = false;
-    if (h.type === "all") inside = true;
-    if (h.type === "row") inside = n && n.mode !== "cols" && h.r >= n.r0 && h.r <= n.r1;
-    else if (h.type === "col") inside = n && n.mode === "cols" && h.ci >= n.c0 && h.ci <= n.c1;
-    else inside = n && n.mode === "cells" && h.r >= n.r0 && h.r <= n.r1 && h.ci >= n.c0 && h.ci <= n.c1;
-    if (!inside) {
-      if (h.type === "row") this.sel = { mode: "rows", ar: h.r, er: h.r, ac: 0, ec: nc - 1 };
-      else if (h.type === "col") this.sel = { mode: "cols", ar: 0, er: nr - 1, ac: h.ci, ec: h.ci };
-      else this.sel = { mode: "cells", ar: h.r, er: h.r, ac: h.ci, ec: h.ci };
-      this.updateInfo(); this.schedule();
+    var n = this.norm(), inside = false, defs;
+    if (h.type === "ann") {
+      var ai = this.annIdx(h.ann); this.annTarget = h.ann; this.sel = { mode: "cols", ar: 0, er: nr - 1, ac: ai.i0, ec: ai.i1 }; this.updateInfo(); this.schedule();
+      defs = [["ann_copy", "Copy the sequence (5' to 3')"], ["ann_edit", "Edit \"" + h.ann.name + "\"..."], ["ann_del", "Delete " + (h.ann.kind === "feature" ? "feature" : h.ann.kind), 1]];
+    } else {
+      if (h.type === "all") inside = true;
+      if (h.type === "row") inside = n && n.mode !== "cols" && h.r >= n.r0 && h.r <= n.r1;
+      else if (h.type === "col") inside = n && n.mode === "cols" && h.ci >= n.c0 && h.ci <= n.c1;
+      else inside = n && n.mode === "cells" && h.r >= n.r0 && h.r <= n.r1 && h.ci >= n.c0 && h.ci <= n.c1;
+      if (!inside) {
+        if (h.type === "row") this.sel = { mode: "rows", ar: h.r, er: h.r, ac: 0, ec: nc - 1 };
+        else if (h.type === "col") this.sel = { mode: "cols", ar: 0, er: nr - 1, ac: h.ci, ec: h.ci };
+        else this.sel = { mode: "cells", ar: h.r, er: h.r, ac: h.ci, ec: h.ci };
+        this.updateInfo(); this.schedule();
+      }
+      var withAnn = (h.type === "cell" || h.type === "col") ? ANN_MENU : [];
+      if (this.ro) defs = withAnn.concat([["copy", "Copy   (Ctrl+C)"], ["copyfasta", "Copy as FASTA"], ["copyfasta_ng", "Copy as FASTA (no gaps)"], ["-"], ["ann_dl", "Annotations (TSV)"], ["ann_clear", "Delete all annotations", 1], ["-"], ["dl_kept", "FASTA (aligned)"], ["dl_ungapped", "FASTA (no gaps)"]]);
+      else defs = withAnn.concat(MENUS[h.type] || [], COMMON);
     }
-    var self = this, menu = ensureMenu(), defs = (MENUS[h.type] || []).concat(COMMON);
+    var self = this, menu = ensureMenu();
     menu.innerHTML = "";
     defs.forEach(function (d) {
       var el = document.createElement("div");
@@ -862,7 +1046,7 @@
           var pane = self.root.closest(".tab-pane") || document, rb = pane.querySelector("[id$='ed_reset']");
           if (rb) rb.click();
         } else self.act(d[0]);
-        self.scroll.focus();
+        if (d[0].indexOf("ann_") !== 0) self.scroll.focus();
       });
       menu.appendChild(el);
     });
@@ -871,11 +1055,147 @@
     menu.style.top = Math.max(2, Math.min(e.clientY, window.innerHeight - menu.offsetHeight - 4)) + "px";
   };
 
+  /* ---- annotations: primers, probes and features drawn above the sequences ------------------------------- */
+  var COMPL = { A: "T", T: "A", G: "C", C: "G", U: "A", R: "Y", Y: "R", K: "M", M: "K", S: "S", W: "W", B: "V", V: "B", D: "H", H: "D", N: "N" };
+  function revcomp(sq) { var o = ""; for (var i = sq.length - 1; i >= 0; i--) o += COMPL[sq.charAt(i)] || "N"; return o; }
+  function mixHex(hex, f) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(hex || ""); if (!m) return "#e8e8e8";
+    var n = parseInt(m[1], 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+    r = Math.round(r + (255 - r) * f); g = Math.round(g + (255 - g) * f); b = Math.round(b + (255 - b) * f);
+    return "#" + ((1 << 24) + (r << 16) + (g << 8) + b).toString(16).slice(1);
+  }
+  function oligoInfo(sq) {
+    var gc = 0, i, c; for (i = 0; i < sq.length; i++) { c = sq.charAt(i); if (c === "G" || c === "C") gc++; }
+    var n = sq.length, tm = n < 14 ? 4 * gc + 2 * (n - gc) : 64.9 + 41 * (gc - 16.4) / n;
+    return n + " nt, GC " + (n ? Math.round(100 * gc / n) : 0) + "%, Tm about " + tm.toFixed(1) + " \u00b0C";
+  }
+  Editor.prototype.annIdx = function (a) {            // first and last display column of an annotation
+    for (var k = 0; k < this.annLay.length; k++) if (this.annLay[k].ann === a) return this.annLay[k];
+    return { i0: 0, i1: 0 };
+  };
+  // where the annotations sit (display columns), and in which lane; the names are counted in the width so they never overlap
+  Editor.prototype.buildAnn = function () {
+    var cw = this.cw, pos = {}, i, items = [], ends = [];
+    for (i = 0; i < this.cols.length; i++) pos[this.cols[i]] = i;
+    this.anns.forEach(function (a) {
+      var a0 = -1, a1 = -1, c, pi;
+      for (c = a.c0; c <= a.c1; c++) { pi = pos[c]; if (pi === undefined) continue; if (a0 < 0) a0 = pi; a1 = pi; }
+      if (a0 < 0) return;
+      var x1 = a0 * cw, x2 = (a1 + 1) * cw, tw = a.name.length * 6.4 + 8;
+      items.push({ ann: a, i0: a0, i1: a1, a: x1, b: (a.kind === "feature" ? Math.max(x2, x1 + tw) : x2 + 6 + tw) + 4 });
+    });
+    items.sort(function (x, y) { return x.a - y.a || y.b - x.b; });
+    items.forEach(function (it) { var k = 0; while (k < ends.length && ends[k] + 3 > it.a) k++; it.lane = k; ends[k] = it.b; });
+    this.annLay = items; this.annLanes = ends.length;
+  };
+  // base: x of display column 0 on the screen; i0..i1: the display columns that are on the screen
+  Editor.prototype.drawAnns = function (ctx, base, y0, i0, i1) {
+    var cw = this.cw, W = this.W, k, ci;
+    ctx.save(); ctx.beginPath(); ctx.rect(LW, y0 - 1, W - LW, this.annLanes * ANN_H + 2); ctx.clip();
+    for (k = 0; k < this.annLay.length; k++) {
+      var it = this.annLay[k], a = it.ann;
+      if (it.i1 < i0 || it.i0 > i1) continue;
+      var x1 = base + it.i0 * cw, x2 = base + (it.i1 + 1) * cw, y = y0 + it.lane * ANN_H, hh = ANN_H - 3, ym = y + hh / 2, tip = Math.min(6, hh / 2, (x2 - x1) * 0.5);
+      var col = a.color || "#a020f0", fw = a.strand === 1 && it.i1 <= i1, rv = a.strand === -1 && it.i0 >= i0;
+      ctx.beginPath();
+      if (fw) { ctx.moveTo(x1, y); ctx.lineTo(x2 - tip, y); ctx.lineTo(x2, ym); ctx.lineTo(x2 - tip, y + hh); ctx.lineTo(x1, y + hh); }
+      else if (rv) { ctx.moveTo(x2, y); ctx.lineTo(x1 + tip, y); ctx.lineTo(x1, ym); ctx.lineTo(x1 + tip, y + hh); ctx.lineTo(x2, y + hh); }
+      else { ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.lineTo(x2, y + hh); ctx.lineTo(x1, y + hh); }
+      ctx.closePath();
+      ctx.textBaseline = "middle"; ctx.font = "11px Segoe UI, Arial, sans-serif";
+      if (a.kind === "feature") {
+        ctx.fillStyle = mixHex(col, 0.15); ctx.fill(); ctx.strokeStyle = "rgba(15,23,42,.35)"; ctx.lineWidth = 1; ctx.stroke();
+        var tw = ctx.measureText(a.name).width, inside = tw + 6 < x2 - x1;
+        ctx.textAlign = inside ? "center" : "left";
+        ctx.fillStyle = inside ? (/^#[0-9a-f]{6}$/i.test(col) && (0.299 * parseInt(col.slice(1, 3), 16) + 0.587 * parseInt(col.slice(3, 5), 16) + 0.114 * parseInt(col.slice(5, 7), 16)) < 150 ? "#fff" : "#111") : "#222";
+        ctx.fillText(a.name, inside ? (x1 + x2) / 2 : x2 + 4, ym);
+      } else {                                                    // primers and probes: outlined, bases written inside
+        ctx.fillStyle = "#fff"; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 1.4; ctx.stroke();
+        if (cw >= 9) {
+          ctx.font = "12px Consolas, 'Courier New', monospace"; ctx.textAlign = "center"; ctx.fillStyle = "#111827";
+          for (ci = Math.max(it.i0, i0); ci <= Math.min(it.i1, i1); ci++) { var ch = a.chars[this.cols[ci]]; if (ch) ctx.fillText(ch, base + ci * cw + cw / 2, ym); }
+          ctx.font = "11px Segoe UI, Arial, sans-serif";
+        }
+        ctx.textAlign = "left"; ctx.fillStyle = col; ctx.fillText(a.name, x2 + 6, ym);
+      }
+    }
+    ctx.restore(); ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  };
+  Editor.prototype.nextAnnName = function (kind) {
+    var pre = kind === "feature" ? "feature-" : kind + "-", n = 1, used = {}; this.anns.forEach(function (a) { used[a.name] = 1; });
+    while (used[pre + n]) n++; return pre + n;
+  };
+  Editor.prototype.annAct = function (a) {
+    var self = this, m = this.model, n = this.norm(), i, c, code, ch;
+    if (a === "ann_dl") {
+      var rows = ["type\tname\tstart\tend\tstrand\tlength\tsequence_5to3\tfrom_sequence"];
+      this.anns.forEach(function (x) { rows.push([x.kind, x.name, x.c0 + 1, x.c1 + 1, x.strand === -1 ? "-" : (x.strand === 1 ? "+" : "."), x.seq ? x.seq.length : "", x.seq || "", x.row || "consensus"].join("\t")); });
+      if (rows.length === 1) { this.say("There are no annotations yet."); return; }
+      this.download(rows.join("\n") + "\n", "alignment_annotations.tsv"); return;
+    }
+    if (a === "ann_copy") {
+      var tc = this.annTarget; if (!tc || !tc.seq) { this.say("This annotation has no sequence."); return; }
+      toClipboard(tc.seq, function (ok) { self.say(ok ? "Copied " + tc.seq.length + " bases." : "The browser did not allow copying."); });
+      return;
+    }
+    if (a === "ann_clear") { var k = this.anns.length; this.anns = []; this.layout(); this.say(k + " annotation(s) deleted."); return; }
+    if (a === "ann_del") { var t = this.annTarget; this.anns = this.anns.filter(function (x) { return x !== t; }); this.annTarget = null; this.layout(); this.say("Deleted."); return; }
+    if (a === "ann_edit") {
+      var tg = this.annTarget; if (!tg) return;
+      this.askAnn({ kind: tg.kind, name: tg.name, color: tg.color, strand: tg.strand, info: tg.seq ? oligoInfo(tg.seq) : "" }, function (res) { tg.name = res.name; tg.color = res.color; if (tg.kind === "feature") tg.strand = res.strand; self.layout(); });
+      return;
+    }
+    if (!n || n.mode === "rows") { this.say("Select some bases (or whole columns) first, then right-click."); return; }
+    var kind = a === "ann_ft" ? "feature" : ((a === "ann_bf" || a === "ann_br") ? "probe" : "primer");
+    var strand = a === "ann_ft" ? 0 : ((a === "ann_pr" || a === "ann_br") ? -1 : 1);
+    var sel = this.selCols(n), seq = "", chars = {};
+    for (i = 0; i < sel.length; i++) {                      // the bases of the first selected sequence (whole columns: the consensus); gaps are skipped
+      c = sel[i]; code = n.mode === "cols" ? m.consensusCode(c) : m.rows[n.r0][c];
+      if (code === GAP) continue; ch = String.fromCharCode(code).toUpperCase().replace("U", "T");
+      seq += ch; chars[c] = strand === -1 ? (COMPL[ch] || "N") : ch;
+    }
+    if (kind !== "feature") {
+      if (seq.length < 10) { this.say("A primer or probe needs at least 10 bases (gaps do not count)."); return; }
+      if (seq.length > 150) { this.say("That is too long for a primer or probe (max 150 bases)."); return; }
+      if (strand === -1) seq = revcomp(seq);
+    }
+    var c0 = Math.min.apply(null, sel), c1 = Math.max.apply(null, sel), rowName = n.mode === "cols" ? null : m.names[n.r0];
+    this.askAnn({ kind: kind, name: this.nextAnnName(kind), color: kind === "probe" ? "#0f9d8a" : (kind === "primer" ? "#a020f0" : "#3b82f6"), strand: strand, info: kind === "feature" ? (seq.length + " bases") : oligoInfo(seq) }, function (res) {
+      self.anns.push({ kind: kind, name: res.name, color: res.color, strand: kind === "feature" ? res.strand : strand, c0: c0, c1: c1, chars: chars, seq: kind === "feature" ? seq : seq, row: rowName });
+      self.layout(); self.say(kind + " \"" + res.name + "\" added (right-click it to edit or delete; right-click anywhere > Annotations (TSV) saves the list).");
+    });
+  };
+  // small dialog: name, colour (and direction for a feature)
+  Editor.prototype.askAnn = function (init, cb) {
+    var self = this, esc = function (t) { return String(t).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); };
+    var back = document.createElement("div");
+    back.style.cssText = "position:fixed;inset:0;background:rgba(15,23,42,.38);z-index:10001;display:flex;align-items:center;justify-content:center";
+    var title = init.kind === "feature" ? "Feature" : (init.kind === "probe" ? "Probe" : "Primer") + (init.strand === -1 ? " (\u2212)" : " (+)");
+    var box = document.createElement("div");
+    box.style.cssText = "background:#fff;border-radius:12px;width:min(400px,92vw);box-shadow:0 20px 50px rgba(0,0,0,.35);font:13px system-ui,Segoe UI,Arial,sans-serif;color:#1f3c5f;padding:16px 18px";
+    box.innerHTML = '<div style="font-weight:700;font-size:14px;margin-bottom:10px">' + esc(title) + '</div>' +
+      '<label style="display:block;margin-bottom:8px">Name<br><input class="aa-name" type="text" style="width:100%;padding:5px 8px;border:1px solid #cbd5e1;border-radius:7px"></label>' +
+      (init.kind === "feature" ? '<label style="display:block;margin-bottom:8px">Direction<br><select class="aa-dir" style="width:100%;padding:5px 8px;border:1px solid #cbd5e1;border-radius:7px"><option value="0">None</option><option value="1">Forward \u25b6</option><option value="-1">Reverse \u25c0</option></select></label>' : '') +
+      '<label style="display:block;margin-bottom:8px">Colour <input class="aa-col" type="color" style="vertical-align:middle"></label>' +
+      (init.info ? '<div style="color:#64748b;font-size:12px;margin-bottom:10px">' + esc(init.info) + '</div>' : '') +
+      '<div style="display:flex;justify-content:flex-end;gap:8px"><button type="button" class="aa-cancel" style="padding:6px 14px;border:1px solid #cbd5e1;background:#fff;border-radius:8px;cursor:pointer">Cancel</button><button type="button" class="aa-ok" style="padding:6px 16px;border:0;background:#2c7be5;color:#fff;border-radius:8px;cursor:pointer;font-weight:600">OK</button></div>';
+    back.appendChild(box); document.body.appendChild(back);
+    var nm = box.querySelector(".aa-name"), cl = box.querySelector(".aa-col"), dr = box.querySelector(".aa-dir");
+    nm.value = init.name; cl.value = /^#[0-9a-f]{6}$/i.test(init.color || "") ? init.color : "#a020f0"; if (dr) dr.value = String(init.strand || 0);
+    var close = function () { back.remove(); self.scroll.focus(); };
+    var ok = function () { var v = nm.value.replace(/[\r\n]/g, " ").trim(); if (!v) { nm.focus(); return; } close(); cb({ name: v, color: cl.value, strand: dr ? +dr.value : init.strand }); };
+    box.querySelector(".aa-ok").addEventListener("click", ok); box.querySelector(".aa-cancel").addEventListener("click", close);
+    back.addEventListener("mousedown", function (e) { if (e.target === back) close(); });
+    box.addEventListener("keydown", function (e) { e.stopPropagation(); if (e.key === "Enter") { e.preventDefault(); ok(); } else if (e.key === "Escape") close(); });
+    setTimeout(function () { nm.focus(); nm.select(); }, 20);
+  };
+
   /* ---- drawing ------------------------------------------------------------------------------ */
   Editor.prototype.draw = function () {
     var m = this.model; if (!m) return;
     this.sizeCanvas();
     var W = this.W, H = this.H; if (!W || !H) return;
+    if (this.wrapMode) { this.drawWrap(); return; }
     var HEAD = this.head, oy = this.bar, st = this.stats();
     var ctx = this.ctx, cw = this.cw, cols = this.cols, nr = m.rows.length;
     var sx = this.scroll.scrollLeft, sy = this.scroll.scrollTop, dpr = this.dpr || 1;
@@ -935,8 +1255,7 @@
     for (r = r0; r <= r1; r++) {
       y = HEAD + r * ROW_H - sy;
       if (n && r >= n.r0 && r <= n.r1 && n.mode !== "cols") { ctx.fillStyle = "#dbe8fb"; ctx.fillRect(0, y, LW, ROW_H - 1); }
-      var nm = m.names[r], maxc = Math.floor((LW - 14 - 30) / 7.2);
-      if (nm.length > maxc) nm = nm.substring(0, maxc - 1) + "\u2026";
+      var nm = shortName(m.names[r]);
       ctx.fillStyle = r === refIdx ? "#a04000" : "#1f3c5f"; ctx.fillText(nm, 8, y + ROW_H / 2);
       ctx.textAlign = "right";
       if (r === refIdx) { ctx.fillStyle = "#a04000"; ctx.fillText("REF", LW - 6, y + ROW_H / 2); }
@@ -973,9 +1292,11 @@
       ctx.globalAlpha = 1;
     }
     ctx.restore();
+    if (this.annLanes) this.drawAnns(ctx, LW - sx, oy + RULER_H + CONS_H + 3, c0, c1);
     ctx.textAlign = "left"; ctx.fillStyle = "#1f3c5f"; ctx.font = "bold 12px Consolas, 'Courier New', monospace";
     ctx.fillText("Consensus", 8, oy + RULER_H + CONS_H / 2 - 1);
     ctx.fillStyle = "#7b8794"; ctx.font = "11px Consolas, monospace"; ctx.fillText("column", 8, oy + 8);
+    if (this.annLanes) ctx.fillText("annotations", 8, oy + RULER_H + CONS_H + 3 + (ANN_H - 3) / 2);
     if (this.bar) { ctx.fillText(this.barMode === "occ" ? "bases (not gaps)" : "conservation", 8, 14); }
     ctx.strokeStyle = "#dfe3e8"; ctx.beginPath(); ctx.moveTo(0, HEAD - 0.5); ctx.lineTo(W, HEAD - 0.5); ctx.stroke();
 
@@ -994,6 +1315,98 @@
       ctx.fillStyle = "#e67e22"; ctx.fillRect(0, ly - 1.5, W, 3);
     }
     this.drawOv();
+  };
+
+  /* ---- Auto wrap: the alignment cut into blocks that fit the width (ruler, annotations, sequences, consensus) ---- */
+  Editor.prototype.drawWrap = function () {
+    var m = this.model, W = this.W, H = this.H, ctx = this.ctx, cw = this.cw, cols = this.cols, nr = m.rows.length, st = this.stats(), dpr = this.dpr || 1;
+    var sy = this.scroll.scrollTop, bpr = this.bpr, bh = this.blockH, nb = Math.max(1, Math.ceil(cols.length / bpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    ctx.font = "12px Consolas, 'Courier New', monospace"; ctx.textBaseline = "middle"; ctx.textAlign = "center";
+    var b0 = Math.max(0, Math.floor(sy / bh)), b1 = Math.min(nb - 1, Math.floor((sy + H) / bh));
+    var n = this.norm(), refIdx = this.refIndex(), refRow = refIdx >= 0 ? m.rows[refIdx] : null, txt = cw >= 8;
+    var step = cw >= 14 ? 5 : (cw >= 8 ? 10 : 50), b, ci, r, i0, i1, x, y, code, col, ytop, yAnn, yRows, yCons, cons, r0, r1, pos = null, mi;
+    if (this.marks && this.marks.length) { pos = {}; for (ci = 0; ci < cols.length; ci++) pos[cols[ci]] = ci; }
+    for (b = b0; b <= b1; b++) {
+      i0 = b * bpr; i1 = Math.min(cols.length - 1, i0 + bpr - 1);
+      ytop = b * bh - sy; yAnn = ytop + RULER_H; yRows = yAnn + this.annH; yCons = yRows + nr * ROW_H;
+      cons = []; for (ci = i0; ci <= i1; ci++) cons.push(m.consensusCode(cols[ci]));
+      // ruler
+      ctx.font = "12px Consolas, 'Courier New', monospace"; ctx.textAlign = "center";
+      for (ci = i0; ci <= i1; ci++) {
+        col = cols[ci]; x = LW + (ci - i0) * cw;
+        if (!m.keep[col]) { ctx.fillStyle = "#e67e22"; ctx.fillRect(x, ytop + RULER_H - 4, cw, 3); }
+        if ((col + 1) % step === 0) {
+          ctx.fillStyle = "#7b8794"; ctx.fillRect(x + cw / 2 - 0.5, ytop + RULER_H - 7, 1, 4);
+          ctx.fillStyle = "#52606d"; ctx.fillText(String(col + 1), x + cw / 2, ytop + 8);
+        }
+      }
+      if (this.annLanes) this.drawAnns(ctx, LW - i0 * cw, yAnn + 1, i0, i1);
+      // sequences
+      r0 = Math.max(0, Math.floor((-yRows) / ROW_H)); r1 = Math.min(nr - 1, Math.floor((H - yRows) / ROW_H));
+      ctx.font = "12px Consolas, 'Courier New', monospace"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      for (r = r0; r <= r1; r++) {
+        y = yRows + r * ROW_H;
+        for (ci = i0; ci <= i1; ci++) {
+          col = cols[ci]; code = m.rows[r][col]; x = LW + (ci - i0) * cw;
+          ctx.globalAlpha = m.keep[col] ? 1 : 0.3;
+          var same = this.dots && code !== GAP && r !== refIdx && code === (refRow ? refRow[col] : cons[ci - i0]);
+          if (code !== GAP && !same) { ctx.fillStyle = FILL[code] || "#f4f0c8"; ctx.fillRect(x, y, cw, ROW_H - 1); }
+          if (txt) {
+            if (code === GAP) { ctx.fillStyle = "#9aa5b1"; ctx.fillText("-", x + cw / 2, y + ROW_H / 2); }
+            else if (same) { ctx.fillStyle = "#9aa5b1"; ctx.fillText(".", x + cw / 2, y + ROW_H / 2); }
+            else { ctx.fillStyle = "#1f2d3d"; ctx.fillText(String.fromCharCode(code), x + cw / 2, y + ROW_H / 2); }
+          } else if (code === GAP) { ctx.fillStyle = "#e6e9ee"; ctx.fillRect(x, y + ROW_H / 2 - 1, cw, 2); }
+        }
+      }
+      ctx.globalAlpha = 1;
+      // consensus
+      for (ci = i0; ci <= i1; ci++) {
+        col = cols[ci]; x = LW + (ci - i0) * cw; code = cons[ci - i0]; ctx.globalAlpha = m.keep[col] ? 1 : 0.3;
+        if (code !== GAP) { ctx.fillStyle = FILL[code] || "#f4f0c8"; ctx.fillRect(x, yCons + 2, cw, CONS_H - 3); }
+        if (txt) { ctx.fillStyle = code === GAP ? "#9aa5b1" : "#1f2d3d"; ctx.fillText(String.fromCharCode(code), x + cw / 2, yCons + 2 + CONS_H / 2 - 1); }
+      }
+      ctx.globalAlpha = 1;
+      // search hits
+      if (pos) {
+        for (mi = 0; mi < this.marks.length; mi++) {
+          var mk = this.marks[mi], mr = m.names.indexOf(mk.name); if (mr < 0) continue;
+          var a0 = -1, a1 = -1, cp, pi;
+          for (cp = mk.c0; cp <= mk.c1; cp++) { pi = pos[cp]; if (pi === undefined) continue; if (a0 < 0) a0 = pi; a1 = pi; }
+          if (a0 < 0 || a1 < i0 || a0 > i1) continue;
+          var s0 = Math.max(a0, i0), s1 = Math.min(a1, i1), mx = LW + (s0 - i0) * cw, mw = (s1 - s0 + 1) * cw, my = yRows + mr * ROW_H;
+          ctx.fillStyle = mk.s === "-" ? "rgba(46,204,113,.50)" : "rgba(255,213,0,.60)"; ctx.fillRect(mx, my, mw, ROW_H - 1);
+          ctx.strokeStyle = mk.s === "-" ? "#1e8449" : "#b7950b"; ctx.lineWidth = 1.6; ctx.strokeRect(mx + 0.5, my + 0.5, mw - 1, ROW_H - 2);
+        }
+      }
+      // names (every block)
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, yRows, LW, nr * ROW_H + CONS_H); ctx.textAlign = "left"; ctx.font = "12px Consolas, 'Courier New', monospace";
+      for (r = r0; r <= r1; r++) {
+        y = yRows + r * ROW_H;
+        if (n && r >= n.r0 && r <= n.r1 && n.mode !== "cols") { ctx.fillStyle = "#dbe8fb"; ctx.fillRect(0, y, LW, ROW_H - 1); }
+        var nm = shortName(m.names[r]);
+        ctx.fillStyle = r === refIdx ? "#a04000" : "#1f3c5f"; ctx.fillText(nm, 8, y + ROW_H / 2);
+        ctx.textAlign = "right";
+        if (r === refIdx) { ctx.fillStyle = "#a04000"; ctx.fillText("REF", LW - 6, y + ROW_H / 2); }
+        else { ctx.fillStyle = "#9aa5b1"; ctx.fillText(st.rowPct[r] + "%", LW - 6, y + ROW_H / 2); }
+        ctx.textAlign = "left";
+      }
+      ctx.fillStyle = "#1f3c5f"; ctx.font = "bold 12px Consolas, 'Courier New', monospace"; ctx.fillText("Consensus", 8, yCons + 2 + CONS_H / 2 - 1);
+      ctx.fillStyle = "#7b8794"; ctx.font = "11px Consolas, monospace"; ctx.fillText("column", 8, ytop + 8);
+      if (this.annLanes) ctx.fillText("annotations", 8, yAnn + 1 + (ANN_H - 3) / 2);
+      ctx.strokeStyle = "#dfe3e8"; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(LW - 0.5, ytop); ctx.lineTo(LW - 0.5, yCons + CONS_H); ctx.moveTo(0, ytop + bh - 8.5); ctx.lineTo(W, ytop + bh - 8.5); ctx.stroke();
+      // selection
+      if (n) {
+        var q0 = Math.max(n.c0, i0), q1 = Math.min(n.c1, i1);
+        if (q1 >= q0) {
+          var sx0 = LW + (q0 - i0) * cw, sw = (q1 - q0 + 1) * cw, sy0 = yRows + n.r0 * ROW_H, sh = (n.r1 - n.r0 + 1) * ROW_H;
+          ctx.fillStyle = "rgba(44,123,229,.16)"; ctx.fillRect(sx0, sy0, sw, sh);
+          ctx.strokeStyle = "#2c7be5"; ctx.lineWidth = 1.5; ctx.strokeRect(sx0 + 0.5, sy0 + 0.5, sw - 1, sh - 1);
+          if (n.mode !== "rows") { ctx.fillStyle = "rgba(44,123,229,.22)"; ctx.fillRect(sx0, ytop, sw, RULER_H - 1); }
+        }
+      }
+      ctx.textAlign = "center";
+    }
   };
 
   /* ---- Shiny wiring --------------------------------------------------------------------------- */
@@ -1041,6 +1454,8 @@
     if (window.Shiny && window.Shiny.addCustomMessageHandler) register();
     else setTimeout(wait, 30);
   })();
+
+  setInterval(function () { for (var k in REG) { try { REG[k].tick(); } catch (e) {} } }, 800);
 
   window.SangerlyMSA = { get: get, Model: Model, _registry: REG };
 })();

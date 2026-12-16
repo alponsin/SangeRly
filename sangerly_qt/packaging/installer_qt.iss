@@ -1,8 +1,6 @@
 ; Inno Setup 6.3+ script for the Qt version. Compile it after packaging/build_exe.py (folder dist_qt\SangeRly).
 #define AppName "SangeRly"
-#ifndef AppVer
-#define AppVer "1.0.0"
-#endif
+#define AppVer "1.0.1"
 #define Src "..\dist_qt\SangeRly"
 ; AppPublisher is shown in the installer and in the Windows "unknown publisher" prompt; use the name on the certificate.
 #define AppPublisher "SangeRly"

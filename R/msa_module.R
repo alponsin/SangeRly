@@ -56,7 +56,7 @@
 # step, the alignment itself has no size limit here.
 .msa_orient <- function(seqs, k = 8L, maxlen = 2e5, progress = NULL) {
   if (length(seqs) < 2) return(list(seqs = seqs, flipped = character()))
-  rc <- function(s) as.character(Biostrings::reverseComplement(Biostrings::DNAString(s)))
+  rc <- function(s) tryCatch(as.character(Biostrings::reverseComplement(Biostrings::DNAString(s))), error = function(e) s)   # not nucleotides: left as it is
   kmers <- function(s) {
     n <- nchar(s)
     if (n < k) return(character())
@@ -183,6 +183,51 @@ msa_trim_trimal <- function(aln, bin, flag = "-automated1", gt = NULL, st = NULL
   list(kept = kept, trimmed = trimmed)
 }
 
+# Annotations (primers, probes, features) are stored on the columns of the whole alignment (0-based c0, c1). In the trimmed result the
+# columns that were left out are gone: the positions are moved to the kept columns; an annotation with no kept column is dropped.
+.msa_map_anns <- function(anns, kept) {
+  if (!length(anns) || is.null(kept) || !any(kept)) return(list())
+  cs <- cumsum(kept); out <- list()
+  for (a in anns) {
+    c0 <- as.integer(a$c0); c1 <- as.integer(a$c1)
+    if (is.na(c0) || is.na(c1) || c0 < 0L || c1 >= length(kept)) next
+    n0 <- if (kept[c0 + 1L]) cs[c0 + 1L] - 1L else cs[c0 + 1L]          # first kept column at or after c0 (0-based)
+    n1 <- cs[c1 + 1L] - 1L                                                  # last kept column at or before c1
+    if (n1 < n0 || n1 < 0L) next
+    a$c0 <- n0; a$c1 <- n1
+    if (length(a$chars)) {
+      k <- suppressWarnings(as.integer(names(a$chars))); ok <- !is.na(k) & k >= 0L & k < length(kept) & kept[k + 1L]
+      nw <- a$chars[ok]; names(nw) <- cs[k[ok] + 1L] - 1L; a$chars <- as.list(nw)
+    }
+    out[[length(out) + 1L]] <- a
+  }
+  out
+}
+# Primers / probes as extra rows of a FASTA alignment: the oligo under the columns it covers (as the alignment reads there; a reverse primer
+# as the template strand), "-" elsewhere. kept = logical vector of the columns of the file (NULL = all). ungapped = the oligo 5'->3'.
+.msa_ann_rows <- function(anns, nc, kept = NULL, ungapped = FALSE) {
+  out <- character()
+  for (a in anns) {
+    if (!(a$kind %in% c("primer", "probe"))) next
+    if (ungapped) { r <- .nz(a$seq, "") }
+    else {
+      cols <- if (is.null(kept)) seq_len(nc) else which(kept)
+      ch <- vapply(cols - 1L, function(c) { v <- a$chars[[as.character(c)]]; if (is.null(v) || c < a$c0 || c > a$c1) "-" else v }, "")
+      if (isTRUE(a$strand == -1)) ch <- ifelse(ch == "-", "-", chartr("ACGTRYKMBDHVN", "TGCAYRMKVHDBN", toupper(ch)))
+      r <- if (all(ch == "-")) "" else paste(ch, collapse = "")
+    }
+    if (nzchar(r)) { nm <- make.unique(c(names(out), a$name))[length(out) + 1L]; out <- c(out, stats::setNames(r, nm)) }
+  }
+  out
+}
+.msa_ann_sig <- function(anns) paste(vapply(anns, function(a) paste(a$kind, a$name, a$c0, a$c1, a$strand, sep = "|"), ""), collapse = ";")
+.msa_ann_tsv <- function(anns) {
+  rows <- vapply(anns, function(x) paste(c(x$kind, x$name, as.integer(x$c0) + 1L, as.integer(x$c1) + 1L,
+                    if (isTRUE(x$strand == -1)) "-" else if (isTRUE(x$strand == 1)) "+" else ".",
+                    nchar(.nz(x$seq, "")), .nz(x$seq, ""), .nz(x$row, "consensus")), collapse = "\t"), "")
+  c("type\tname\tstart\tend\tstrand\tlength\tsequence_5to3\tfrom_sequence", rows)
+}
+
 msa_apply_mask <- function(aln, kept) {
   m <- msa_matrix(aln)
   out <- apply(m[, kept, drop = FALSE], 1, paste, collapse = "")
@@ -200,6 +245,7 @@ msa_fasta_text <- function(x, width = 60) {
 
 .msa_style <- function() {
   shiny::tags$style(shiny::HTML("
+    .alert-danger{color:#842029!important}.alert-danger code{color:#842029;background:rgba(255,255,255,.6)}.alert-warning{color:#664d03!important}
     .msa-box{overflow-x:auto;background:#fff;border:1px solid #dfe3e8;border-radius:6px;padding:8px}
     .msa-box pre{margin:0 0 10px 0;font-family:Consolas,'Courier New',monospace;font-size:12px;line-height:1.35;background:transparent;border:0;padding:0}
     .msa-box .ruler{color:#7b8794}
@@ -476,11 +522,18 @@ msaEditorUI <- function(id, readonly = FALSE, auto = FALSE, show_removed = TRUE,
     shiny::tags$select(class = "msaed-bars form-select form-select-sm", style = "width:auto",
       shiny::tags$option(value = "cons", "Conservation"), shiny::tags$option(value = "occ", "Bases (not gaps)"),
       shiny::tags$option(value = "none", "None")))
+  wrap <- shiny::tags$label("Wrap",
+    shiny::tags$select(class = "msaed-wrapmode form-select form-select-sm", style = "width:auto",
+      title = "No wrap: one long line (scroll sideways). Auto wrap: blocks that fit the width, one under the other.",
+      shiny::tags$option(value = "none", "No wrap"), shiny::tags$option(value = "auto", "Auto wrap")))
   top <- shiny::div(class = "msaed-toolbar",
     shiny::tags$label("Zoom", shiny::tags$input(type = "range", class = "msaed-zoom", min = 5, max = 24, step = 1, value = 12)),
     if (!readonly) shiny::tags$label(shiny::tags$input(type = "checkbox", class = "msaed-showrm", checked = if (show_removed) NA else NULL), "Show removed columns (faded)"),
     shiny::tags$label(shiny::tags$input(type = "checkbox", class = "msaed-dots"), "Dots = same as reference (or consensus)"),
+    shiny::tags$label(title = "The FASTA downloads of this editor get one extra row for every primer / probe you marked, under the columns it covers (like F, P, R in AliView).",
+                      shiny::tags$input(type = "checkbox", class = "msaed-annrows", checked = NA), "Primers / probes as rows in the FASTA files"),
     bars,
+    wrap,
     if (!readonly) shiny::tags$label("Delete key on bases",
       shiny::tags$select(class = "msaed-delmode form-select form-select-sm", style = "width:auto",
         shiny::tags$option(value = "col", "removes the column"), shiny::tags$option(value = "gap", "replaces by a gap"),
@@ -607,7 +660,7 @@ msaUI <- function(id) {
             shiny::uiOutput(ns("mm2_path_ui")), shiny::uiOutput(ns("mm2_status")),
             shiny::helpText("Every sequence is aligned to the reference (both strands are tried) and the alignment follows the numbering of the reference. ",
                             "The Mutations tab then lists substitutions, insertions and deletions, with Excel and HTML reports."),
-            shiny::helpText("With minimap2 installed, the alignment follows ViralMSA step by step (minimap2 and the CIGAR of its SAM file). ", "Without it, a built-in R aligner does the same job. Sequences that cannot be mapped are left out and listed.")),
+            shiny::helpText("With minimap2, the alignment follows ViralMSA step by step (minimap2 and the CIGAR of its SAM file). Set it up once in More > External programs. ", "Without it, a built-in R aligner does the same job. Sequences that cannot be mapped are left out and listed.")),
           shiny::conditionalPanel(sprintf("input['%s'] && input['%s'] != 'prealigned'", ns("method"), ns("method")),
             shiny::checkboxInput(ns("orient"), "Reverse-complement sequences that fit better in the opposite orientation", TRUE)),
           shiny::conditionalPanel(sprintf("input['%s']", ns("method")),
@@ -637,7 +690,7 @@ msaUI <- function(id) {
               shiny::sliderInput(ns("t_gt"), "-gt", 0, 1, 0.5, 0.05),
               shiny::sliderInput(ns("t_st"), "-st (0 = not used)", 0, 1, 0, 0.05),
               shiny::sliderInput(ns("t_cons"), "-cons (%)", 0, 100, 0, 5)),
-            shiny::uiOutput(ns("tpath_ui")),     # only shown when trimAl is not found automatically
+            shiny::uiOutput(ns("tpath_ui")),
             shiny::uiOutput(ns("trimal_status"))),
           shiny::actionButton(ns("trim_go"), "Apply trimming", icon = shiny::icon("scissors")))))),
       shiny::column(8,
@@ -654,7 +707,8 @@ msaUI <- function(id) {
                                   title = "Reload from alignment + trimming (discards manual edits)"),
               sg_hint(paste("Click a base, a column (ruler) or a name; type a letter to change bases; Delete / Backspace / Space as in the buttons.",
                             "Removed columns are used at once (the other tabs and the downloads follow); they stay faded here and can be restored.",
-                            "Ctrl+F opens the find bar.", "Right-click also offers Reload."))))),
+                            "Everything you change (bases, columns, primers and probes) is applied by itself a second later; the Save menu and the other tabs use it.",
+                            "Ctrl+C copies the selected bases (one sequence) or a FASTA (several). Ctrl+F opens the find bar.", "Right-click also offers Reload."))))),
           shiny::tabPanel("Sequences", shiny::br(),
             shiny::div(style = "display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px",
               shiny::actionButton(ns("sl_az"), "Sort A-Z", icon = shiny::icon("arrow-down-a-z")),
@@ -665,9 +719,13 @@ msaUI <- function(id) {
                 "otherwise unapplied edits are lost.")),
             shiny::uiOutput(ns("seqlist_ui"))),
           shiny::tabPanel("Trimmed result", shiny::br(),
-            shiny::helpText("The alignment that remains after the trimming. You can edit it here too (change an N, delete a column ",
-                            "or a sequence, ...): press 'Apply edits' to make it the result used by the Phylogeny tab and the downloads. ",
-                            "Applying edits in the Editor tab, or trimming again, rebuilds this result and replaces edits made here."),
+            shiny::helpText("The alignment that remains after the trimming, including the columns you left out by hand in the Editor tab. ",
+                            "You can edit it here too (change an N, delete a column or a sequence, set primers and probes, ...): every change is used at once ",
+                            "by the Phylogeny tab, the downloads and the project file. Select bases and press Ctrl+C to copy them; Ctrl+F finds a sequence. ",
+                            "Editing in the Editor tab, or trimming again, rebuilds this result and replaces edits made here."),
+            sg_findbar(ns, paste("Finds the sequence and its reverse complement in every sequence of the trimmed result (strand + = as typed,",
+                                 "strand - = reverse complement). Enter = find (again = next hit), Shift+Enter = previous hit, Esc = close."),
+                       id = "findwrap_t", pre = "tfind"),
             msaEditorUI(ns("trimview"), auto = TRUE, show_removed = FALSE, empty_text = "No trimmed result yet: align, then trim.")),
           shiny::tabPanel("Mutations", shiny::br(),
             shiny::tags$script(shiny::HTML("(function wait(){
@@ -852,16 +910,19 @@ msaUI <- function(id) {
           shiny::actionButton(ns("to_primer_deg"), "Send to Primer design (degenerate primers)", icon = shiny::icon("arrow-right"), class = "btn-sm btn-outline-primary"), " ",
           shiny::actionButton(ns("to_primer_cons"), "Consensus as the template", icon = shiny::icon("arrow-right"), class = "btn-sm btn-outline-primary"),
           shiny::span(class = "text-muted small", " the trimmed result is used if there is one, otherwise the whole alignment")),
+        shiny::checkboxInput(ns("ann_rows"), "Add the primers / probes you marked as rows in the FASTA files (like F, P, R in AliView)", TRUE),
         sg_dlgroup(label = "Save alignment",
-          shiny::downloadButton(ns("dl_aln"), "Alignment (FASTA)"),
-          shiny::downloadButton(ns("dl_trim"), "Trimmed alignment (FASTA)"),
+          shiny::downloadButton(ns("dl_aln"), "Alignment, all columns, with your edits (FASTA)"),
+          shiny::downloadButton(ns("dl_trim"), "Trimmed alignment, with your manual trimming and edits (FASTA)"),
           shiny::downloadButton(ns("dl_ungap"), "Trimmed, gaps removed (FASTA)"),
+          shiny::downloadButton(ns("dl_anns"), "Primers / probes / features of the alignment (TSV)"),
+          shiny::downloadButton(ns("dl_trim_anns"), "Primers / probes / features of the trimmed result (TSV)"),
           shiny::downloadButton(ns("dl_cols"), "Columns (CSV)")))))
 }
 
-msaServer <- function(id, consensus = shiny::reactive(NULL)) {
+msaServer <- function(id, consensus = shiny::reactive(NULL), tools = NULL) {
   shiny::moduleServer(id, function(input, output, session) {
-    rv <- shiny::reactiveValues(aln = NULL, kept = NULL, trimmed = NULL, msg = NULL, info = NULL, ver = 0L,
+    rv <- shiny::reactiveValues(aln = NULL, kept = NULL, trimmed = NULL, msg = NULL, info = NULL, ver = 0L, anns = list(), anns_t = NULL,
                                 pool = data.frame(id = character(), source = character(), bp = integer(),
                                                   seq = character(), stringsAsFactors = FALSE))
 
@@ -888,22 +949,18 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
     shiny::observeEvent(input$method, shiny::updateActionButton(session, "run",
       label = if (identical(input$method, "prealigned")) "Load alignment" else "Align", icon = shiny::icon("play")), ignoreNULL = TRUE)
 
-    output$tpath_ui <- shiny::renderUI({
-      if (nzchar(.msa_find_trimal(""))) NULL      # bundled or on the PATH: no need to ask for a path
-      else shiny::textInput(session$ns("tpath"), "Path to trimal (not found automatically)", "", placeholder = "C:/tools/trimal.exe")
-    })
-    trimal_bin <- shiny::reactive(.msa_find_trimal(.nz(input$tpath, "")))
+    output$tpath_ui <- shiny::renderUI(NULL)         # the programs are set up in More > External programs
+    trimal_bin <- shiny::reactive(.sg_tool_exec(.msa_find_trimal("")))      # trimAl is optional and found automatically (not set up on the External programs page)
     output$trimal_status <- shiny::renderUI({
-      if (nzchar(trimal_bin())) shiny::helpText(paste("trimAl found:", trimal_bin()))
-      else shiny::div(class = "alert alert-warning",
-                      "trimAl was not found. Put trimal.exe in the app folder (trimAL/trimal.exe), add it to the PATH, ",
-                      "or type its full path above. Until then use the built-in rules.")
+      if (nzchar(trimal_bin())) shiny::helpText(paste("trimAl ready:", trimal_bin()))
+      else shiny::div(class = "alert alert-warning", "trimAl was not found. Use the built-in rules.")
     })
+
 
 
     # ---- reset / reorder / rename / delete (used by the buttons and by the Sequences tab) -------------------
     reset_alignment <- function() {
-      rv$aln <- NULL; rv$kept <- NULL; rv$trimmed <- NULL; rv$info <- NULL; rv$msg <- NULL
+      rv$aln <- NULL; rv$kept <- NULL; rv$trimmed <- NULL; rv$info <- NULL; rv$msg <- NULL; rv$anns <- list(); rv$anns_t <- NULL
       session$sendCustomMessage("msaed_clear", list(id = session$ns("editor")))
       session$sendCustomMessage("msaed_clear", list(id = session$ns("trimview")))
       invisible()
@@ -1073,6 +1130,7 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
     # ---- trimming ----------------------------------------------------------------------------------
     do_trim <- function(aln) {
       if (is.null(aln)) return(invisible())
+      rv$anns_t <- NULL                           # the trimmed result is rebuilt: marks set on the old one are dropped (those of the alignment follow)
       rv$ver <- rv$ver + 1L                       # the Editor tab reloads whenever the alignment / trimming changes
       if (identical(P("engine"), "trimal")) {
         bin <- trimal_bin()
@@ -1104,6 +1162,7 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
     run_align <- function() {
       pool <- rv$pool
       if (nrow(pool) < 2) { set_msg("Add at least 2 sequences first.", "warning"); return(invisible()) }
+      rv$anns <- list(); rv$anns_t <- NULL                      # a new alignment: the old primer / probe marks do not fit it
       prog <- .msa_progress(session, "Aligning")
       on.exit(prog$close(), add = TRUE)
       seqs <- stats::setNames(pool$seq, pool$id)
@@ -1123,11 +1182,20 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
       seqs <- gsub("U", "T", gsub("[^A-Z]", "", toupper(gsub("-", "", seqs))))
       seqs <- seqs[nzchar(seqs)]
       if (length(seqs) < 2) { set_msg("At least 2 non-empty sequences are needed.", "warning"); return(invisible()) }
+      bad <- grepl("[^ACGTRYSWKMBDHVN]", seqs)                    # the aligner and the orientation step work on nucleotides only
+      if (any(bad)) {
+        ch <- sort(unique(unlist(strsplit(gsub("[ACGTRYSWKMBDHVN]", "", seqs[bad]), ""))))
+        set_msg(sprintf("%d sequence(s) contain letters that are not nucleotides (%s), for example: %s. These look like protein sequences, or the file is not DNA/RNA. This aligner is for nucleotides: remove those sequences, or translate/back-translate so that all are DNA.",
+                        sum(bad), paste(utils::head(ch, 8), collapse = " "), paste(utils::head(names(seqs)[bad], 3), collapse = ", ")), "danger")
+        return(invisible())
+      }
       if (!length(.msa_methods())) { set_msg("No alignment package is installed (DECIPHER or msa).", "danger"); return(invisible()) }
       method <- .nz(P("method"), .msa_methods()[[1]])
       if (identical(method, "refguided")) {                      # every sequence against ONE reference (like ViralMSA)
         refid <- P("ref_id")
         if (is.null(refid) || !(refid %in% names(seqs))) { set_msg("Choose the reference sequence first.", "warning"); return(invisible()) }
+        ck <- mm2_chk()
+        if (!is.null(ck) && !ck$ok) { set_msg(paste("minimap2 cannot be used:", ck$message), "danger"); return(invisible()) }
         prog$set(10, "aligning every sequence to the reference")
         res <- tryCatch(msa_refalign(seqs, refid, keep_ins = isTRUE(P("ref_ins")), minimap2 = mm2_bin(),
                           progress = function(i, n) prog$set(10 + 80 * i / n, sprintf("aligning %d/%d to the reference", i, n))),
@@ -1234,22 +1302,16 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
       sel <- if (!is.null(ref_sel()) && ref_sel() %in% ids) ref_sel() else if (!is.null(cur) && cur %in% ids) cur else ids[1]
       shiny::selectInput(session$ns("ref_id"), "Reference sequence (one of the sequences in the list)", ids, selected = sel)
     })
-    # ---- minimap2 (ViralMSA's own mapper). It has no Windows build: on Windows it is used through WSL ---------------------
-    output$mm2_path_ui <- shiny::renderUI({
-      if (nzchar(.msa_find_minimap2(""))) NULL                     # found automatically: no need to ask for a path
-      else shiny::textInput(session$ns("mm2path"), "Path to minimap2 (not found automatically; type wsl to use the copy inside WSL)", "", placeholder = "/usr/local/bin/minimap2   or   wsl")
-    })
-    mm2_bin <- shiny::reactive(.msa_find_minimap2(.nz(input$mm2path, "")))
+    # ---- minimap2 (ViralMSA's own mapper): the user types the path of minimap2.exe (Windows) or minimap2 (Linux, macOS) ----------
+    output$mm2_path_ui <- shiny::renderUI(NULL)      # the programs are set up in More > External programs
+    mm2_bin <- shiny::reactive({ if (!is.null(tools)) tools$minimap2() else .msa_find_minimap2("") })
+    mm2_chk <- shiny::reactive({ b <- mm2_bin(); if (nzchar(b)) .mm2_check(b) else NULL })
     output$mm2_status <- shiny::renderUI({
-      b <- mm2_bin()
-      if (startsWith(b, "WSL:")) shiny::helpText("minimap2 found inside WSL (Windows Subsystem for Linux).")
-      else if (nzchar(b)) shiny::helpText(shiny::span("minimap2 found:"), " ", shiny::tags$code(b))
-      else shiny::div(class = "alert alert-warning",
-                      shiny::p("minimap2 was not found, so the built-in R aligner is used."),
-                      shiny::p("minimap2 has no Windows version. On Windows, install it inside WSL: open PowerShell and run the first command, then run the second command in the Ubuntu window, and restart this page."),
-                      shiny::p(shiny::tags$code("wsl --install")), shiny::p(shiny::tags$code("sudo apt install minimap2")),
-                      shiny::p("On Linux or macOS, install it normally (apt, brew or conda)."))
+      b <- mm2_bin(); ck <- mm2_chk()
+      if (!is.null(ck) && ck$ok) shiny::helpText(shiny::span(style = "color:#198754;", "\u2714 minimap2 ", ck$version, " will be used."))
+      else shiny::helpText("minimap2 is not available, so the built-in R aligner is used. To use minimap2, set it up in ", .sg_tools_link(), ".")
     })
+
     shiny::observeEvent(input$ref_file, {
       x <- tryCatch(Biostrings::readDNAStringSet(input$ref_file$datapath), error = function(e) NULL)
       if (is.null(x) || !length(x)) { set_msg("No sequence could be read from that reference file.", "warning"); return() }
@@ -1390,14 +1452,21 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
       if (is.null(kept) && !is.null(rv$trimmed)) aln <- rv$trimmed     # trimAl gave no column list: edit its result
       session$sendCustomMessage("msaed_load", list(
         id = session$ns("editor"), names = unname(names(aln)), seqs = unname(as.character(aln)),
-        keep = if (is.null(kept)) NULL else paste(as.integer(kept), collapse = "")))
+        keep = if (is.null(kept)) NULL else paste(as.integer(kept), collapse = ""),
+        anns = if (is.null(rv$kept) && !is.null(rv$trimmed)) list() else unname(rv$anns)))
       invisible()
+    }
+    trim_anns <- function() {                    # the primers / probes drawn on the trimmed result: the ones edited there, else those of the alignment moved to the kept columns
+      if (!is.null(rv$anns_t)) return(unname(rv$anns_t))
+      kp <- rv$kept
+      if (is.null(kp) || length(kp) != nchar(rv$aln[1])) return(list())
+      unname(.msa_map_anns(rv$anns, kp))
     }
     push_trim <- function() {
       tr <- rv$trimmed
       if (is.null(tr)) session$sendCustomMessage("msaed_clear", list(id = session$ns("trimview")))
       else session$sendCustomMessage("msaed_load", list(id = session$ns("trimview"), names = unname(names(tr)),
-                                                        seqs = unname(as.character(tr)), keep = NULL))
+                                                        seqs = unname(as.character(tr)), keep = NULL, anns = trim_anns()))
       invisible()
     }
     shiny::observeEvent(rv$ver, { push_editor(); push_trim() }, ignoreInit = TRUE)
@@ -1406,6 +1475,8 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
     # ---- find a sequence in the alignment, on both strands (the find bar opens with Ctrl+F; see R/ui_helpers.R) ------------
     sg_find_server(input, output, session, get_aln = function() rv$aln, editor_id = session$ns("editor"),
                    msg_none = "Align the sequences first.")
+    sg_find_server(input, output, session, get_aln = function() rv$trimmed, editor_id = session$ns("trimview"),
+                   msg_none = "There is no trimmed result yet: align, then trim.", pre = "tfind")
     shiny::observeEvent(input$trimview_state, {
       s <- input$trimview_state
       nm <- as.character(unlist(s$names)); sq <- as.character(unlist(s$seqs))
@@ -1415,6 +1486,8 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
       if (length(kept) != nchar(aln[1])) kept <- rep(TRUE, nchar(aln[1]))
       if (!any(kept)) { shiny::showNotification("Every column was removed; nothing was applied.", type = "warning"); return() }
       rv$trimmed <- msa_apply_mask(aln, kept)
+      an <- if (length(s$anns)) unname(s$anns) else list()               # primers / probes set on the trimmed result: remembered
+      rv$anns_t <- if (identical(.msa_ann_sig(an), .msa_ann_sig(.msa_map_anns(rv$anns, rv$kept)))) NULL else an
       if (!isTRUE(s$auto)) shiny::showNotification(sprintf("Trimmed result updated: %d sequences, %d columns.", length(aln), sum(kept)), type = "message")
     })
     shiny::observeEvent(input$editor_state, {
@@ -1425,6 +1498,7 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
       kept <- strsplit(as.character(.nz(s$keep, "")), "")[[1]] == "1"
       if (length(kept) != nchar(aln[1])) kept <- rep(TRUE, nchar(aln[1]))
       rv$aln <- aln; rv$kept <- kept
+      rv$anns <- if (length(s$anns)) unname(s$anns) else list()
       rv$trimmed <- if (any(kept)) msa_apply_mask(aln, kept) else NULL
       set_msg(NULL)
       push_trim()
@@ -1520,24 +1594,39 @@ msaServer <- function(id, consensus = shiny::reactive(NULL)) {
 
     output$dl_aln <- shiny::downloadHandler(
       filename = function() "alignment.fasta",
-      content = function(file) { shiny::req(rv$aln); writeLines(msa_fasta_text(rv$aln), file) })
+      content = function(file) { shiny::req(rv$aln); a <- rv$aln
+        if (!isFALSE(input$ann_rows)) a <- c(.msa_ann_rows(rv$anns, nchar(a[1])), a)
+        writeLines(msa_fasta_text(a), file) })
     output$dl_trim <- shiny::downloadHandler(
       filename = function() "alignment_trimmed.fasta",
-      content = function(file) { shiny::req(rv$trimmed); writeLines(msa_fasta_text(rv$trimmed), file) })
+      content = function(file) { shiny::req(rv$trimmed); a <- rv$trimmed
+        if (!isFALSE(input$ann_rows)) a <- c(.msa_ann_rows(trim_anns(), nchar(a[1])), a)
+        writeLines(msa_fasta_text(a), file) })
     output$dl_ungap <- shiny::downloadHandler(
       filename = function() "trimmed_ungapped.fasta",
-      content = function(file) { shiny::req(rv$trimmed); writeLines(msa_fasta_text(stats::setNames(gsub("-", "", rv$trimmed), names(rv$trimmed))), file) })
+      content = function(file) { shiny::req(rv$trimmed)
+        a <- stats::setNames(gsub("-", "", rv$trimmed), names(rv$trimmed))
+        if (!isFALSE(input$ann_rows)) a <- c(.msa_ann_rows(trim_anns(), nchar(rv$trimmed[1]), ungapped = TRUE), a)
+        writeLines(msa_fasta_text(a), file) })
+    output$dl_anns <- shiny::downloadHandler(
+      filename = function() "alignment_annotations.tsv",
+      content = function(file) { writeLines(.msa_ann_tsv(rv$anns), file) })
+    output$dl_trim_anns <- shiny::downloadHandler(
+      filename = function() "trimmed_annotations.tsv",
+      content = function(file) { writeLines(.msa_ann_tsv(trim_anns()), file) })
     output$dl_cols <- shiny::downloadHandler(
       filename = function() "alignment_columns.csv",
       content = function(file) { utils::write.csv(col_df(), file, row.names = FALSE) })
 
     # ---- project file: what is saved / restored (used by the Project tab) -----------------------------
     get_state <- function() shiny::isolate(list(pool = rv$pool, aln = rv$aln, kept = rv$kept, trimmed = rv$trimmed,
-                                                info = rv$info, meta = rv$meta, trim_meta = rv$trim_meta))
+                                                info = rv$info, meta = rv$meta, trim_meta = rv$trim_meta,
+                                                anns = rv$anns, anns_t = rv$anns_t))
     set_state <- function(s) {
       rv$pool <- if (is.data.frame(s$pool)) s$pool else rv$pool[0, , drop = FALSE]
       rv$aln <- s$aln; rv$kept <- s$kept; rv$trimmed <- s$trimmed; rv$info <- s$info
       rv$meta <- s$meta; rv$trim_meta <- s$trim_meta; rv$msg <- NULL
+      rv$anns <- if (length(s$anns)) unname(s$anns) else list(); rv$anns_t <- if (length(s$anns_t)) unname(s$anns_t) else NULL
       if (is.null(s$aln)) reset_alignment() else rv$ver <- rv$ver + 1L     # the editors reload from rv
       invisible()
     }

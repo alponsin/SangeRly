@@ -2,6 +2,14 @@
 # The calculations are in popgen_core.R; the network viewer is www/sangerly_network.js.
 # Packages: ape (needed), DT, pegas (optional: median-joining / haploNet networks).   install.packages(c("ape", "pegas"))
 
+# Opens a folder / file on this computer after saving. Only in the desktop version (or when R runs on your own computer):
+# on a server (shinyapps.io) there is no screen to open it on, so nothing is done there.
+.sg_open <- function(path) {
+  if (!(nzchar(Sys.getenv("SANGERLY_DESKTOP")) || interactive())) return(invisible(FALSE))
+  f <- get(paste0("browse", "URL"), envir = asNamespace("utils"))
+  tryCatch({ f(path); invisible(TRUE) }, error = function(e) invisible(FALSE), warning = function(w) invisible(FALSE))
+}
+
 .pg_cols <- function(n) {
   base <- c("#2c7be5", "#e67e22", "#27ae60", "#c0392b", "#8e44ad", "#16a085", "#f1c40f", "#7f8c8d", "#d35400", "#2980b9")
   if (n <= length(base)) base[seq_len(n)] else grDevices::hcl.colors(n, "Dark 3")
@@ -1380,7 +1388,7 @@ popgenServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::
       rv_saved(list(type = if (length(fail)) "warning" else "success",
                     txt = paste0(sprintf("Saved %d item(s) in %s: ", length(done), dir), paste(done, collapse = "; "),
                                  if (length(fail)) paste0(". Could not write: ", paste(fail, collapse = "; ")) else "", if (isTRUE(rv$net_built)) ". The network (SVG + PNG) follows in a moment." else ". (No network was built, so there is no network file.)")))
-      tryCatch(utils::browseURL(dir), error = function(e) NULL, warning = function(w) NULL)
+      .sg_open(dir)
     }
     shiny::observeEvent(input$rep_all, save_all())
     shiny::observeEvent(input$net_save, {
@@ -1396,7 +1404,7 @@ popgenServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::
       f1 <- file.path(o$dir, paste0(o$name, "_haplotype_network.svg")); f2 <- file.path(o$dir, paste0(o$name, "_haplotype_network.png"))
       okS <- tryCatch({ writeLines(x$svg, f1, useBytes = TRUE); TRUE }, error = function(e) FALSE)
       okP <- tryCatch({ writeBin(jsonlite::base64_dec(sub("^data:image/png;base64,", "", x$png)), f2); TRUE }, error = function(e) FALSE)
-      if (isTRUE(o$net_only)) { set_msg_at("net", if (okS && okP) sprintf("Saved %s and %s in %s.", basename(f1), basename(f2), o$dir) else "The network could not be written to the folder.", if (okS && okP) "success" else "warning"); tryCatch(utils::browseURL(o$dir), error = function(e) NULL, warning = function(w) NULL) }
+      if (isTRUE(o$net_only)) { set_msg_at("net", if (okS && okP) sprintf("Saved %s and %s in %s.", basename(f1), basename(f2), o$dir) else "The network could not be written to the folder.", if (okS && okP) "success" else "warning"); .sg_open(o$dir) }
       else if (okS) rv_saved(list(type = "success", txt = paste0("Saved in ", o$dir, ": ", paste(c(o$done, basename(f1), if (okP) basename(f2)), collapse = "; "), if (length(o$fail)) paste0(". Could not write: ", paste(o$fail, collapse = "; ")) else "", ".")))
     })
     shiny::observeEvent(input$rep_folder, {
@@ -1404,7 +1412,7 @@ popgenServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::
       dir <- trimws(nz(input$rep_dir, "")); if (!nzchar(dir)) { rv_saved(list(type = "warning", txt = "Type or choose a folder.")); return() }
       res <- tryCatch(pg_arl_save(dir, nz(input$rep_name, "sangerly"), arl_rep()), error = function(e) e)
       if (inherits(res, "error")) rv_saved(list(type = "danger", txt = paste("The result could not be saved:", conditionMessage(res))))
-      else { rv_saved(list(type = "success", txt = sprintf("Saved. Open this file: %s", res))); tryCatch(utils::browseURL(res), error = function(e) NULL, warning = function(w) NULL) }
+      else { rv_saved(list(type = "success", txt = sprintf("Saved. Open this file: %s", res))); .sg_open(res) }
     })
     output$rep_saved <- shiny::renderUI({ x <- rv_saved(); if (is.null(x)) NULL else shiny::div(class = paste0("alert alert-", x$type), style = "padding:6px 10px;margin:4px 0;font-size:13px;word-break:break-all", x$txt) })
     output$rep_txt <- shiny::downloadHandler("population_genetics_report.txt", function(file) {

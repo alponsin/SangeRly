@@ -927,8 +927,10 @@ pr_analyse <- function(prim, prm = pr_params()) {
   })
   do.call(rbind, rows)
 }
-pr_pair_table <- function(prim, prm = pr_params()) {
+pr_pair_table <- function(prim, prm = pr_params(), ta_delta = 5) {
   n <- nrow(prim); if (n < 2L) return(NULL)
+  tmv <- vapply(prim$Sequence, function(z) pr_tm(z, prm)[["mean"]], 0, USE.NAMES = FALSE)
+  isprobe <- grepl("probe|taqman|(^|[_-])P$", prim$Name, ignore.case = TRUE)
   rows <- list(); k <- 0L
   full <- n * (n - 1L) / 2L <= 36L                            # many pairs: fast estimate only
   for (i in 1:(n - 1L)) for (j in (i + 1L):n) {
@@ -941,7 +943,8 @@ pr_pair_table <- function(prim, prm = pr_params()) {
     }
     k <- k + 1L
     rows[[k]] <- data.frame(`Primer 1` = prim$Name[i], `Primer 2` = prim$Name[j],
-                            `Delta Tm` = round(abs(pr_tm(prim$Sequence[i], prm)[["mean"]] - pr_tm(prim$Sequence[j], prm)[["mean"]]), 1),
+                            `Delta Tm` = round(abs(tmv[i] - tmv[j]), 1),
+                            `Ta (C)` = if (isprobe[i] || isprobe[j]) NA_real_ else mx_ta_suggest(c(tmv[i], tmv[j]), "conv", ta_delta),
                             `Hetero-dimer dG` = round(gany, 1), `3' hetero-dimer dG` = round(gend, 1), `3' pairs (bp)` = d$n3,
                             Verdict = if (gany < -9 || gend < -5) "FAIL" else if (gany < -6 || gend < -3 || d$n3 > prm$n3_max || tmx > prm$struct_tm_max) "CHECK" else "OK",
                             check.names = FALSE, stringsAsFactors = FALSE)
@@ -1175,7 +1178,8 @@ pr_gb_parse <- function(txt) {
     if (f$type == "source") next
     lp <- .pr_loc_parts(f$loc); if (is.null(lp)) next
     q <- lapply(f$q, function(z) gsub("^\"|\"$", "", trimws(z)))
-    nm <- q[["gene"]]; if (is.null(nm)) nm <- q[["locus_tag"]]; if (is.null(nm)) nm <- q[["product"]]; if (is.null(nm)) nm <- ""
+    nm <- q[["gene"]]; if (is.null(nm)) nm <- q[["locus_tag"]]; if (is.null(nm)) nm <- q[["product"]]
+    if (is.null(nm)) nm <- q[["label"]]; if (is.null(nm)) nm <- q[["note"]]; if (is.null(nm)) nm <- ""      # label: the name SnapGene / SeqBuilder / Qt exports use
     pr <- q[["product"]]; if (is.null(pr)) pr <- ""
     rows[[length(rows) + 1L]] <- data.frame(Type = f$type, Name = nm, Product = pr, Start = min(lp$parts$start), End = max(lp$parts$end),
                                            Strand = lp$strand, Length = sum(lp$parts$end - lp$parts$start + 1L), Parts = nrow(lp$parts),
@@ -2745,3 +2749,112 @@ pr_plot_msa <- function(aln, from = 1L, to = NULL, F = NULL, R = NULL, P = NULL,
     ggplot2::theme_minimal(base_size = 11) +
     ggplot2::theme(panel.grid = ggplot2::element_blank(), axis.text.y = ggplot2::element_text(size = 8, hjust = 1), plot.subtitle = ggplot2::element_text(size = 8.5, colour = "grey30"))
 }
+
+
+# ---- SnapGene files (.dna / .rna): the sequence is read here, so a file opened in "Open and view files" (or a new upload) can be used as a template ----
+# A SnapGene file is a series of blocks: 1 byte type, 4 bytes length (big endian), then the data. Block 0 = the sequence (first byte: flags, bit 1 = circular),
+# block 9 = the file header ("SnapGene"). Features (block 10) are not read: use the GenBank file when the genes must be chosen by name.
+pr_is_snapgene <- function(path) {
+  b <- tryCatch(readBin(path, "raw", n = 16L), error = function(e) raw())
+  length(b) >= 14L && b[1] == as.raw(9) && identical(b[6:13], charToRaw("SnapGene"))
+}
+pr_read_snapgene <- function(path) {
+  b <- readBin(path, "raw", n = file.size(path)); n <- length(b)
+  if (!pr_is_snapgene(path)) stop("This is not a SnapGene file (.dna / .rna).")
+  be32 <- function(i) sum(as.numeric(as.integer(b[i:(i + 3L)])) * c(16777216, 65536, 256, 1))
+  pos <- 1L; sq <- NULL; circ <- FALSE; fx <- NULL; px <- NULL
+  txt <- function(s, e) if (e < s) "" else iconv(rawToChar(b[s:e][b[s:e] != as.raw(0)]), "UTF-8", "UTF-8", sub = "")
+  while (pos + 4L <= n) {
+    type <- as.integer(b[pos]); len <- be32(pos + 1L); s <- pos + 5L; e <- s + len - 1
+    if (e > n) break
+    if (type == 0L && len >= 2) {
+      circ <- bitwAnd(as.integer(b[s]), 1L) > 0L
+      v <- b[(s + 1L):e]; v <- v[v != as.raw(0)]
+      sq <- rawToChar(v)
+    } else if (type == 10L) fx <- txt(s, e)        # block 10: features (XML)
+    else if (type == 5L) px <- txt(s, e)           # block 5: primers (XML)
+    pos <- as.integer(e + 1)
+  }
+  if (is.null(sq)) stop("No sequence found in this SnapGene file.")
+  sq <- gsub("U", "T", toupper(gsub("[^A-Za-z]", "", sq)))      # an RNA file is used as its DNA copy (U -> T)
+  ann <- tryCatch(.pr_sg_annot(fx, px, sq), error = function(e) list(features = .pr_empty_feat(), primers = .pr_empty_prim()))
+  list(seq = sq, circular = circ, name = sub("\\.[^.]*$", "", basename(path)), features = ann$features, primers = ann$primers, parts = ann$parts)
+}
+.pr_empty_feat <- function() data.frame(Name = character(), Type = character(), Start = integer(), End = integer(), Strand = character(), stringsAsFactors = FALSE)
+.pr_empty_prim <- function() data.frame(Name = character(), Seq = character(), Start = integer(), End = integer(), Strand = character(), stringsAsFactors = FALSE)
+.pr_xml_unesc <- function(x) { x <- gsub("&lt;", "<", x, fixed = TRUE); x <- gsub("&gt;", ">", x, fixed = TRUE); x <- gsub("&quot;", "\"", x, fixed = TRUE)
+  x <- gsub("&apos;", "'", x, fixed = TRUE); gsub("&amp;", "&", x, fixed = TRUE) }
+.pr_xml_attrs <- function(tag) {
+  m <- regmatches(tag, gregexpr("[A-Za-z_:]+=\"[^\"]*\"", tag))[[1]]
+  if (!length(m)) return(character())
+  setNames(.pr_xml_unesc(sub("^[^=]+=\"", "", sub("\"$", "", m))), sub("=.*$", "", m))
+}
+.pr_xml_blocks <- function(x, tagname) {
+  if (is.null(x) || !nzchar(x)) return(character())
+  m <- regmatches(x, gregexpr(sprintf("(?s)<%s\\b[^>]*?(/>|>.*?</%s>)", tagname, tagname), x, perl = TRUE))[[1]]
+  m
+}
+.pr_range <- function(r) { z <- suppressWarnings(as.integer(strsplit(r, "-", fixed = TRUE)[[1]])); if (length(z) < 2L || anyNA(z[1:2])) NULL else c(min(z[1:2]), max(z[1:2])) }
+# features (block 10) and primers (block 5) of a SnapGene file
+.pr_sg_annot <- function(fx, px, sq) {
+  fe <- list(); parts <- list()
+  for (b in .pr_xml_blocks(fx, "Feature")) {
+    a <- .pr_xml_attrs(sub("(?s)>.*$", ">", b, perl = TRUE)); nm <- if (!is.na(a["name"])) a[["name"]] else ""
+    sg <- regmatches(b, gregexpr("<Segment\\b[^>]*>", b))[[1]]
+    rg <- lapply(sg, function(t) { at <- .pr_xml_attrs(t); if (!is.na(at["type"]) && at[["type"]] == "gap") NULL else .pr_range(if (is.na(at["range"])) "" else at[["range"]]) })
+    rg <- Filter(Negate(is.null), rg); if (!length(rg)) next
+    P <- data.frame(start = vapply(rg, `[`, 1L, 1L), end = vapply(rg, `[`, 1L, 2L))
+    d <- if (!is.na(a["directionality"])) a[["directionality"]] else "0"
+    st <- if (d == "1") "+" else if (d == "2") "-" else "."
+    fe[[length(fe) + 1L]] <- data.frame(Name = nm, Type = if (!is.na(a["type"])) a[["type"]] else "misc_feature", Start = min(P$start), End = max(P$end), Strand = st, stringsAsFactors = FALSE)
+    parts[[length(parts) + 1L]] <- P
+  }
+  pr <- list()
+  for (b in .pr_xml_blocks(px, "Primer")) {
+    a <- .pr_xml_attrs(sub("(?s)>.*$", ">", b, perl = TRUE)); sqp <- toupper(gsub("[^A-Za-z]", "", if (!is.na(a["sequence"])) a[["sequence"]] else ""))
+    for (t in regmatches(b, gregexpr("<BindingSite\\b[^>]*>", b))[[1]]) {
+      at <- .pr_xml_attrs(t); r <- .pr_range(if (is.na(at["location"])) "" else at[["location"]]); if (is.null(r)) next
+      bs <- if (!is.na(at["boundStrand"])) at[["boundStrand"]] else "0"
+      pr[[length(pr) + 1L]] <- data.frame(Name = if (!is.na(a["name"])) a[["name"]] else "primer", Seq = gsub("U", "T", sqp), Start = r[1], End = r[2], Strand = if (bs == "1") "-" else "+", stringsAsFactors = FALSE)
+    }
+  }
+  list(features = if (length(fe)) do.call(rbind, fe) else .pr_empty_feat(), parts = parts, primers = if (length(pr)) do.call(rbind, pr) else .pr_empty_prim())
+}
+# annotations of a GenBank record (pr_gb_parse): features, and the primers = primer_bind features read from the sequence
+pr_gb_annot <- function(g) {
+  f <- g$features; if (is.null(f) || !nrow(f)) return(list(features = .pr_empty_feat(), primers = .pr_empty_prim()))
+  fe <- data.frame(Name = f$Name, Type = f$Type, Start = f$Start, End = f$End, Strand = f$Strand, stringsAsFactors = FALSE)
+  k <- which(f$Type %in% c("primer_bind", "primer"))
+  pr <- if (length(k)) data.frame(Name = ifelse(nzchar(f$Name[k]), f$Name[k], paste0("primer", seq_along(k))),
+          Seq = vapply(k, function(i) { s <- substr(g$seq, f$Start[i], f$End[i]); if (f$Strand[i] == "-") .pr_rc(s) else s }, ""),
+          Start = f$Start[k], End = f$End[k], Strand = ifelse(f$Strand[k] == "-", "-", "+"), stringsAsFactors = FALSE) else .pr_empty_prim()
+  list(features = fe[!fe$Type %in% c("primer_bind", "primer"), , drop = FALSE], primers = pr)
+}
+# any sequence file -> list(name, seq, circular, features, primers, parts) with its annotations; NULL when it is a plain FASTA / text file
+pr_read_annot <- function(path, fname = basename(path)) {
+  nm0 <- sub("\\.[^.]*$", "", fname)
+  if (pr_is_snapgene(path)) {
+    g <- pr_read_snapgene(path)
+    return(list(name = nm0, seq = g$seq, circular = g$circular, features = g$features, primers = g$primers, parts = g$parts))
+  }
+  ln <- readLines(path, warn = FALSE)
+  if (any(grepl("^LOCUS\\s", ln[seq_len(min(5L, length(ln)))])) && any(grepl("^ORIGIN", ln))) {
+    g <- pr_gb_parse(ln); a <- pr_gb_annot(g)
+    return(list(name = if (nzchar(g$accession)) g$accession else nm0, seq = g$seq, circular = any(grepl("^LOCUS.*circular", ln[1], ignore.case = TRUE)),
+                features = a$features, primers = a$primers, parts = g$parts))
+  }
+  NULL
+}
+# any sequence file -> text lines that pr_parse_fasta() understands: SnapGene (.dna / .rna), GenBank, FASTA or plain text
+pr_read_seqfile <- function(path, fname = basename(path)) {
+  if (pr_is_snapgene(path)) {
+    g <- pr_read_snapgene(path); return(c(paste0(">", sub("\\.[^.]*$", "", fname)), g$seq))
+  }
+  ln <- readLines(path, warn = FALSE)
+  if (any(grepl("^LOCUS\\s", ln[seq_len(min(5L, length(ln)))])) && any(grepl("^ORIGIN", ln))) {
+    g <- tryCatch(pr_gb_parse(ln), error = function(e) NULL)
+    if (!is.null(g)) return(c(paste0(">", if (nzchar(g$accession)) g$accession else sub("\\.[^.]*$", "", fname)), g$seq))
+  }
+  ln
+}
+

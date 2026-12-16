@@ -270,6 +270,25 @@ plot_frames <- function(six) {
 
 fasta_of <- function(lst) paste0(">", names(lst), "\n", unlist(lst), collapse = "\n")
 
+# Trace data of one read for the Fusion tool, written in the orientation of the consensus (reverse reads: trace reversed,
+# channels complemented, peak positions mirrored). Only the trimmed region of the trace is kept to keep the message small.
+fusion_read_export <- function(rd, label, dir) {
+  tr <- rd$traces; pl <- as.integer(rd$ploc)
+  if (is.null(tr) || !length(pl) || nrow(tr) < 2) return(NULL)
+  n <- nrow(tr)
+  sp <- if (length(pl) > 1) stats::median(abs(diff(pl))) else 10
+  if (!is.finite(sp) || sp <= 0) sp <- 10
+  lo <- max(1L, as.integer(floor(min(pl) - sp))); hi <- min(n, as.integer(ceiling(max(pl) + sp)))
+  rc <- isTRUE(rd$rc)
+  sub <- if (rc) tr[hi:lo, , drop = FALSE] else tr[lo:hi, , drop = FALSE]
+  rel <- if (rc) hi - pl + 1L else pl - lo + 1L
+  chan <- lapply(c("A", "C", "G", "T"), function(ch)
+    if (ch %in% colnames(sub)) as.integer(round(sub[, ch])) else integer(nrow(sub)))
+  names(chan) <- c("A", "C", "G", "T")
+  list(label = label, dir = if (identical(dir, "Reverse")) "R" else "F", rc = rc,
+       seq = rd$seq, qual = as.integer(rd$qual), ploc = as.integer(rel), tr = chan)
+}
+
 # ------------------------------------------------------------------------------
 # UI
 # ------------------------------------------------------------------------------
@@ -338,6 +357,7 @@ assemblyUI <- function(id) {
           checkboxInput(ns("auto_del"), "Delete bases below a Phred threshold while assembling", FALSE),
           numericInput(ns("auto_q"), "Auto-delete threshold (Phred <)", 15, 0, 60))),
       actionButton(ns("go"), "ASSEMBLE / RECALCULATE", icon = icon("play"), class = "btn-danger w-100 mb-3"),
+      actionButton(ns("to_fusion_side"), "Send to Fusion annotation", icon = icon("link"), class = "btn-outline-primary w-100 mb-3"),
       div(class = "sidebar-sec",
         tags$details(tags$summary("3. Session"),
           downloadButton(ns("dl_sess"), "Save session (.rds)"),
@@ -367,6 +387,7 @@ assemblyUI <- function(id) {
           br(),
           downloadButton(ns("dl_all_fasta"), "All consensus sequences (FASTA)"),
           downloadButton(ns("dl_all_csv"), "Summary (CSV)"),
+          actionButton(ns("to_fusion_all"), "Send all samples to Fusion annotation", icon = icon("link"), class = "btn-outline-primary"),
           helpText("Click a row to open that sample in the Alignment tab. The crop settings of the Consensus and export tab apply to every sample.")),
         tabPanel("Overview", value = "ring", br(), uiOutput(ns("boxes")), uiOutput(ns("welcome"))),
 
@@ -508,7 +529,10 @@ assemblyUI <- function(id) {
           downloadButton(ns("dl_aln"), "Alignment FASTA"),
           downloadButton(ns("dl_csv"), "Per-position decisions (CSV)"),
           downloadButton(ns("dl_var"), "Variants (CSV)"),
-          downloadButton(ns("dl_report"), "HTML report"))
+          downloadButton(ns("dl_report"), "HTML report"),
+          actionButton(ns("to_fusion"), "Send to Fusion annotation", icon = icon("link"), class = "btn-outline-primary"),
+          helpText("Sends the consensus of this sample together with the forward / reverse chromatograms to More > Fusion gene annotation, ",
+                   "where the trace around the breakpoint is shown and checked."))
       )
     )
   )
@@ -1051,6 +1075,36 @@ assemblyServer <- function(id, email = "") {
         }
         writeLines(if (length(out)) fasta_of(out) else "", file)
       })
+
+    # --- send consensus + chromatograms to More > Fusion gene annotation ---------------------------------------------
+    send_to_fusion <- function(all_samples) {
+      s <- snapshot()
+      if (!length(s)) { showNotification("Assemble the reads first.", type = "warning"); return(invisible()) }
+      if (!all_samples) s <- s[intersect(rv$cur, names(s))]
+      out <- list()
+      for (nm in names(s)) {
+        st <- s[[nm]]
+        if (!isTRUE(st$aln$ok)) next
+        ct <- sample_contigs(st); ct <- ct[nzchar(unlist(ct))]
+        if (!length(ct)) next
+        rds <- list()
+        for (i in seq_along(st$aln$reads)) {
+          if (st$aln$labels[i] %in% st$excl) next
+          e <- fusion_read_export(st$aln$reads[[i]], st$aln$labels[i], st$aln$strand[i])
+          if (!is.null(e)) rds[[length(rds) + 1L]] <- e
+        }
+        cons <- lapply(seq_along(ct), function(j)
+          list(name = if (length(ct) == 1) nm else paste0(nm, "_", names(ct)[j]), seq = gsub("-", "", ct[[j]])))
+        out[[length(out) + 1L]] <- list(sample = nm, contigs = unname(cons), reads = unname(rds))
+      }
+      if (!length(out)) { showNotification("No assembled consensus to send.", type = "warning"); return(invisible()) }
+      session$sendCustomMessage("fusion_load", list(samples = unname(out)))
+      showNotification(sprintf("Sent %d sample(s) with chromatograms to Fusion gene annotation.", length(out)), type = "message")
+    }
+    observeEvent(input$to_fusion, send_to_fusion(FALSE))
+    observeEvent(input$to_fusion_all, send_to_fusion(TRUE))
+    observeEvent(input$to_fusion_side, send_to_fusion(TRUE))     # button under ASSEMBLE: every assembled sample
+
     output$dl_all_csv <- downloadHandler(
       filename = function() paste0("sangerly_samples_", format(Sys.time(), "%Y%m%d_%H%M"), ".csv"),
       content = function(file) utils::write.csv(isolate(smp_df()), file, row.names = FALSE))

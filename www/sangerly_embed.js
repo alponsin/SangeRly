@@ -5,7 +5,7 @@
   if (q.get('embed') !== '1') return;
   document.documentElement.classList.add('sg-embed');
   var st = { saved: null, notes: [], msa: null, nav: null };
-  var VERSION = 16;                                   // the Qt window checks this number (sangerly/mainwindow.py: NEED_JS)
+  var VERSION = 17;                                   // the Qt window checks this number (sangerly/mainwindow.py: NEED_JS)
 
   // click the tab titled `titles[i]` inside the tool `tab`; tries for ~6 s because the tool is drawn after the tab changes
   // MSA: "method:<code>" chooses the alignment method (Tools > Multiple sequence alignment > Align with ...), "trim" goes to the trimming step
@@ -182,8 +182,15 @@
       var nav = mainNav(pane); if (nav) nav.classList.add('sg-maintabs');
     });
   }
+  // The tab that is shown. A tab inside the More menu is an item of the dropdown: the dropdown toggle itself is also 'active' and
+  // is called More, which made the window open a second tab named "More".
+  function activeTabLink() {
+    return document.querySelector('.navbar-nav .dropdown-menu a.active[data-value]') ||
+           document.querySelector('.navbar-nav a.nav-link.active[data-value]:not(.dropdown-toggle)') ||
+           document.querySelector('.navbar-nav a.nav-link.active[data-value]');
+  }
   function activeSub() {
-    var a = document.querySelector('.navbar-nav a.nav-link.active[data-value]'); if (!a) return null;
+    var a = activeTabLink(); if (!a) return null;
     var pane = document.querySelector('.tab-pane[data-value="' + a.getAttribute('data-value') + '"]'); if (!pane) return null;
     var nav = mainNav(pane); if (!nav) return null;
     var l = nav.querySelector('a.nav-link.active, a.active'); if (!l) return null;
@@ -265,12 +272,13 @@
     // read by the window every second: steps that have results (green ticks) and the open tab
     status: function () {
       var ids = [].map.call(document.querySelectorAll('.sg-card.done[data-go]'), function (c) { return c.getAttribute('data-go'); });
-      var a = document.querySelector('.navbar-nav a.nav-link.active[data-value]');
+      var a = activeTabLink();
       var sel = document.getElementById('asm-sample_sel');
       var samples = sel ? [].map.call(sel.options, function (o) { return o.value; }) : [];
       return JSON.stringify({ ready: !!(window.Shiny && Shiny.shinyapp && Shiny.shinyapp.isConnected && Shiny.shinyapp.isConnected()),
                               done: ids, tab: a ? a.getAttribute('data-value') : null, saved: st.saved,
-                              samples: samples, cur: sel ? sel.value : null, sub: activeSub(), msa: st.msa, nav: st.nav, ver: VERSION });
+                              samples: samples, cur: sel ? sel.value : null, sub: activeSub(), msa: st.msa, nav: st.nav, ver: VERSION,
+                              lang: (function () { try { return localStorage.getItem('sg_lang') || 'en'; } catch (e) { return 'en'; } })() });
     },
     // choose a sample of the open assembly (the selector of the Assembly tab)
     msaMethod: msaMethod, msaTrim: msaTrim, distAnalysis: distAnalysis,
@@ -283,6 +291,13 @@
     msaRun: function (o) { return shinySet('msa-qt_align', o); },
     msaTrimRun: function (o) { return shinySet('msa-qt_trim', o); },
     apply: applyInputs,
+    // language of the tools (EN / ID), chosen in the Qt window: the same buttons as the web version, which are hidden here
+    setLang: function (l) {
+      var b = document.querySelector('#sg_lang button[data-l="' + l + '"]');
+      if (b) { b.click(); return l; }
+      try { localStorage.setItem('sg_lang', l); } catch (e) {}
+      return l;
+    },
     classic: function (on) { document.documentElement.classList.toggle('sg-classic', !!on); return true; },
     showTabs: function (on) { document.documentElement.classList.toggle('sg-showtabs', !!on); return true; },
     pickSample: function (name) {

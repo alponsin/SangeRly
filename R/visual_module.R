@@ -303,6 +303,29 @@
   ty_sorted <- sort(ny[tips])
   half_row <- if (length(ty_sorted) > 1L) 0.5 * stats::median(diff(ty_sorted)) else 0.02
 
+  # backgrounds set by hand (right-click on a tip or a node): one tip, or a whole clade in one box
+  for (h in a$hl) if ((rect || is_fan) && length(h$idx)) {
+    ix <- h$idx; cs <- grDevices::adjustcolor(h$col, alpha.f = .vz_or(h$alpha, 0.45))
+    clade <- identical(h$span, "clade") && length(ix) > 1L
+    if (clade) {
+      m <- tryCatch(ape::getMRCA(tr, ix), error = function(e) NA)
+      q0 <- if (is.null(m) || is.na(m)) min(ptip[ix]) else p_all[m]
+      q1 <- max(lab_end[ix]) + 0.5 * off
+      if (rect) { graphics::rect(q0, min(yy[ix]) - 0.46, q1, max(yy[ix]) + 0.46, col = cs, border = NA); next }
+      p0 <- rep(q0, length(ix)); p1 <- rep(q1, length(ix))
+    } else { p0 <- ptip[ix]; p1 <- lab_end[ix] + 0.5 * off }
+    if (rect) graphics::rect(p0, yy[ix] - 0.46, p1, yy[ix] + 0.46, col = cs, border = NA)
+    else for (j in seq_along(ix)) {
+      i <- ix[j]; tt <- seq(th[i] - 0.46 * dth, th[i] + 0.46 * dth, length.out = 5)
+      graphics::polygon(cx + c(p0[j] * cos(tt), rev(p1[j] * cos(tt))), cy + c(p0[j] * sin(tt), rev(p1[j] * sin(tt))), col = cs, border = NA)
+    }
+  }
+
+  if (rect && length(a$hl)) {                                  # draw the names of the highlighted tips again on top: the background does not dim them
+    ixs <- unique(unlist(lapply(a$hl, function(h) h$idx)))
+    if (length(ixs)) graphics::text(lab_start[ixs], yy[ixs], lab[ixs], adj = c(0, 0.5), col = rep_len(tipcol, n)[ixs], cex = a$cex, font = fnt, xpd = NA)
+  }
+
   # colour blocks behind the names (semi-transparent, drawn over the tree, so lines and names stay readable)
   for (bz in bkl) if (rect || is_fan) {
     mode <- .vz_or(bz$mode, "tip_label")
@@ -376,7 +399,7 @@
     ok <- is.finite(sup) & sup >= a$min_sup
     if (identical(a$sup_style, "text")) {
       nl <- as.character(tr$node.label); nl[!ok] <- ""
-      if (any(nzchar(nl))) ape::nodelabels(nl, frame = "none", adj = c(1.15, -0.35), cex = a$cex * 0.75, col = "#c0392b")
+      if (any(nzchar(nl))) ape::nodelabels(nl, frame = "none", adj = c(1.15, -0.35), cex = a$cex * .vz_or(a$sup_tcex, 0.75), col = .vz_or(a$sup_tcol, "#c0392b"))
     } else if (any(ok)) {
       graphics::points(xx[nodes[ok]], yy[nodes[ok]], pch = 21, col = "#222222", bg = a$sup_col,
                        cex = a$sup_cex * (0.35 + 0.65 * pmin(100, sup[ok]) / 100))
@@ -774,11 +797,21 @@ visualUI <- function(id) {
             shiny::selectInput(ns("sup_style"), "Show the support as",
               c("Numbers" = "text", "Circles (size = support)" = "circle", "Nothing" = "none")),
             shiny::sliderInput(ns("min_sup"), "Hide support below", 0, 100, 0, 5),
+            shiny::conditionalPanel(sprintf("input['%s'] == 'text'", ns("sup_style")),
+              shiny::sliderInput(ns("sup_tcex"), "Number size", 0.3, 2.5, 0.75, 0.05),
+              shiny::div(style = "display:flex;align-items:center;gap:8px;margin-bottom:8px",
+                .vz_color(ns("sup_tcol"), "#c0392b", "Number colour"), shiny::span("Number colour"))),
             shiny::conditionalPanel(sprintf("input['%s'] == 'circle'", ns("sup_style")),
               shiny::sliderInput(ns("sup_cex"), "Circle size", 0.4, 3, 1.2, 0.1),
               shiny::div(style = "display:flex;align-items:center;gap:8px;margin-bottom:8px",
                 .vz_color(ns("sup_col"), "#555555", "Circle colour"), shiny::span("Circle colour")),
               shiny::checkboxInput(ns("sup_leg"), "Legend for the circles", TRUE))),
+          .vz_section("Names and backgrounds set by hand",
+            shiny::helpText("Right-click a tip or a node in the picture and choose 'Edit name and colours': rename a tip, colour its name, ",
+                            "or put a coloured background behind a tip or behind a whole clade."),
+            shiny::sliderInput(ns("hl_alpha"), "Opacity of these backgrounds", 0.1, 1, 0.45, 0.05),
+            shiny::uiOutput(ns("hl_info")),
+            shiny::actionButton(ns("hl_clear"), "Remove all colours set by hand", icon = shiny::icon("eraser"))),
           .vz_section("Legends",
             shiny::checkboxInput(ns("show_leg"), "Show the legends", TRUE),
             shiny::sliderInput(ns("leg_cex"), "Legend text size", 0.5, 1.6, 0.9, 0.1),
@@ -793,7 +826,7 @@ visualUI <- function(id) {
             shiny::div(class = "vz-plotbox", style = "overflow:auto;max-height:84vh;border:1px solid #e3e8ee;border-radius:6px;background:#fff",
               shiny::plotOutput(ns("tree_plot"), width = "auto", height = "auto")),
             shiny::helpText("Left mouse button: hold it on a legend or on the tree and drag to move it. ",
-                            "Right mouse button: click a tip or a node for a menu (reroot)."),
+                            "Right mouse button: click a tip or a node for a menu (rename, colours, reroot)."),
             shiny::uiOutput(ns("sel_ui")),
             shiny::div(style = "display:flex;gap:6px;flex-wrap:wrap;align-items:flex-end;margin:10px 0",
               dlb("dl_svg", "SVG"), dlb("dl_png", "PNG"), dlb("dl_pdf", "PDF"),
@@ -833,7 +866,7 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
                                 epoch = 0L, tbl_epoch = 0L, sel = NULL, msg = NULL,
                                 leg_xy = list(), tx = 0, ty = 0, layer_ov = list(),
                                 lay = list(list(id = "sy", type = "sym"), list(id = "bk", type = "blk"), list(id = "lc", type = "lc")),
-                                lay_n = 0L, vis = list())
+                                lay_n = 0L, vis = list(), tcol = character(), hl = list(), edit_k = NULL)
     pend <- new.env()                   # values waiting for a control that does not exist yet (project opened): cols, outgroup, skip_*
     coords <- new.env()                 # nodes of the last drawing (for the right-click)
     memo <- new.env()                   # size of the picture when it follows the tree; open = layers shown open; made = layers with outputs
@@ -1375,10 +1408,15 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
       }
       lcl <- Filter(function(z) identical(z$type, "lc"), L)       # only one colour per name: the last "Name colour" layer wins
       lc <- if (length(lcl)) lcl[[length(lcl)]] else NULL
+      trd <- drawn(); nt <- ape::Ntip(trd)
+      tcv <- if (is.null(lc)) rep("black", nt) else lc$cols[match(lc$vals, lc$lv)]
+      if (length(rv$tcol)) { hh <- match(names(rv$tcol), trd$tip.label); okh <- !is.na(hh); tcv[hh[okh]] <- unname(rv$tcol[okh]) }
+      hlv <- Filter(function(z) length(z$idx) > 0L, lapply(rv$hl, function(h) {
+        ix <- match(h$tips, trd$tip.label); list(idx = ix[!is.na(ix)], col = h$col, span = h$span, alpha = .vz_or(input$hl_alpha, 0.45)) }))
       list(layout = .vz_or(input$layout, "phylogram"),
            cex = .vz_or(input$cex, 0.9), lwd = .vz_or(input$lwd, 1.5), edge_col = "#222222",
            italic = isTRUE(input$italic), bold = isTRUE(input$bold), family = .vz_or(input$fam, "sans"),
-           tipcol = if (is.null(lc)) NULL else lc$cols[match(lc$vals, lc$lv)],
+           tipcol = tcv, hl = hlv, sup_tcol = .vz_or(input$sup_tcol, "#c0392b"), sup_tcex = .vz_or(input$sup_tcex, 0.75),
            layers = dl, sym_out = si$sym_out,
            align = isTRUE(input$align), guide = .vz_or(input$guide, "0"),
            sup_style = sup_style, min_sup = .vz_or(input$min_sup, 0), sup_col = sup_col, sup_cex = sup_cex,
@@ -1460,13 +1498,71 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
       if (k != n + 1L)
         items[[1L]] <- list(label = if (k <= n) "Reroot on this tip (it becomes the outgroup)"
                                     else "Reroot on this node (its tips become the outgroup)", act = "reroot")
+      items <- c(list(list(label = if (k <= n) "Edit name and colours..." else "Colours of this clade...", act = "edit")), items)
       items[[length(items) + 1L]] <- list(label = "Clear the selection", act = "clear")
       session$sendCustomMessage(paste0(ns("tree_plot"), "_menu"),
                                 list(x = cl$cx, y = cl$cy, title = describe_node(tr, k, labels()), items = items))
     })
+    sel_ids <- function(tr, k) if (k <= ape::Ntip(tr)) tr$tip.label[k] else ape::extract.clade(tr, k)$tip.label
+    open_edit <- function() {
+      tr <- drawn(); k <- rv$sel; shiny::req(tr, k)
+      n <- ape::Ntip(tr); if (k == n + 1L) return()
+      rv$edit_k <- k; ids <- sel_ids(tr, k); is_tip <- k <= n
+      tc0 <- unname(rv$tcol[ids[1]]); if (length(tc0) != 1L || is.na(tc0)) tc0 <- NULL
+      key <- paste(sort(ids), collapse = "\r")
+      hh <- Filter(function(h) identical(paste(sort(h$tips), collapse = "\r"), key), rv$hl)
+      bg0 <- if (length(hh)) hh[[1]]$col else NULL
+      c_tc <- .vz_or(tc0, "#d62728"); c_bg <- .vz_or(bg0, "#cfe3e8")
+      shiny::showModal(shiny::modalDialog(title = describe_node(tr, k, labels()), size = "m", easyClose = TRUE,
+        if (is_tip) shiny::textInput(ns("m_name"), "Name shown in the tree", value = labels()[k], width = "100%"),
+        shiny::div(style = "display:flex;align-items:center;gap:10px",
+          shiny::checkboxInput(ns("m_use_tc"), if (is_tip) "Colour of the name" else "Colour of all the names of the clade", !is.null(tc0)),
+          .vz_color(ns("m_tc"), c_tc, "Name colour")),
+        shiny::div(style = "display:flex;align-items:center;gap:10px",
+          shiny::checkboxInput(ns("m_use_bg"), if (is_tip) "Background behind the name" else "Background behind the whole clade", !is.null(bg0)),
+          .vz_color(ns("m_bg"), c_bg, "Background colour")),
+        shiny::tags$script(shiny::HTML(sprintf("Shiny.setInputValue('%s','%s');Shiny.setInputValue('%s','%s');", ns("m_tc"), c_tc, ns("m_bg"), c_bg))),
+        footer = shiny::tagList(shiny::actionButton(ns("m_remove"), "Remove colours"), shiny::modalButton("Cancel"),
+                                shiny::actionButton(ns("m_apply"), "Apply", class = "btn-primary"))))
+    }
+    hl_key <- function(h) paste(sort(h$tips), collapse = "\r")
+    shiny::observeEvent(input$edit_sel, { open_edit() })
+    shiny::observeEvent(input$m_apply, {
+      tr <- drawn(); k <- rv$edit_k; shiny::req(tr, k)
+      n <- ape::Ntip(tr); ids <- sel_ids(tr, k); is_tip <- k <= n
+      if (is_tip && !is.null(input$m_name)) {
+        nm <- trimws(as.character(input$m_name)); cur <- labels()[k]
+        if (!identical(nm, cur)) {
+          ed <- rv$edits
+          if (!nzchar(nm)) ed <- ed[names(ed) != ids] else ed[ids] <- nm
+          rv$edits <- ed; rv$tbl_epoch <- rv$tbl_epoch + 1L
+        }
+      }
+      tc <- rv$tcol; tc <- tc[!(names(tc) %in% ids)]
+      if (isTRUE(input$m_use_tc)) { v <- rep(.vz_or(input$m_tc, "#d62728"), length(ids)); names(v) <- ids; tc <- c(tc, v) }
+      rv$tcol <- tc
+      key <- paste(sort(ids), collapse = "\r")
+      hl <- Filter(function(h) !identical(hl_key(h), key), rv$hl)
+      if (isTRUE(input$m_use_bg)) hl[[length(hl) + 1L]] <- list(tips = ids, col = .vz_or(input$m_bg, "#cfe3e8"), span = if (is_tip) "tip" else "clade")
+      rv$hl <- hl
+      shiny::removeModal(); rv$sel <- NULL
+    })
+    shiny::observeEvent(input$m_remove, {
+      tr <- drawn(); k <- rv$edit_k; shiny::req(tr, k)
+      ids <- sel_ids(tr, k)
+      rv$tcol <- rv$tcol[!(names(rv$tcol) %in% ids)]
+      rv$hl <- Filter(function(h) !all(h$tips %in% ids), rv$hl)
+      shiny::removeModal(); rv$sel <- NULL
+    })
+    shiny::observeEvent(input$hl_clear, { rv$tcol <- character(); rv$hl <- list() })
+    output$hl_info <- shiny::renderUI({
+      nc <- length(rv$tcol); nb <- length(rv$hl)
+      if (!nc && !nb) NULL else shiny::helpText(sprintf("%d coloured name(s), %d background(s) set by hand.", nc, nb))
+    })
     shiny::observeEvent(input$menu_act, {
       m <- input$menu_act
       if (identical(m$act, "reroot")) do_reroot()
+      else if (identical(m$act, "edit")) open_edit()
       else if (identical(m$act, "clear")) rv$sel <- NULL
       else if (identical(m$act, "leg_reset_one") && !is.null(m$id)) { xy <- rv$leg_xy; xy[[m$id]] <- NULL; rv$leg_xy <- xy }
     })
@@ -1477,6 +1573,7 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
       n <- ape::Ntip(tr)
       shiny::div(class = "alert alert-info", style = "margin-top:8px;padding:8px 12px",
         shiny::strong(describe_node(tr, k, shiny::isolate(labels()))), shiny::tags$br(),
+        if (k != n + 1L) shiny::actionButton(ns("edit_sel"), "Edit name and colours", icon = shiny::icon("pen")),
         if (k != n + 1L) shiny::actionButton(ns("reroot_sel"), "Reroot on the selection", icon = shiny::icon("code-branch")),
         shiny::actionButton(ns("clear_sel"), "Clear the selection"))
     })
@@ -1527,7 +1624,7 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
       select = c("layout", "pal", "guide", "fam", "sup_style", "leg_pos", "dl_dpi"),
       check  = c("last_only", "underscore", "italic", "bold", "align", "scale_bar", "auto_size",
                  "sup_leg", "show_leg"),
-      slider = c("rotate", "open", "cex", "lwd", "zoom_x", "zoom_y", "min_sup", "sup_cex", "leg_cex"),
+      slider = c("rotate", "open", "cex", "lwd", "zoom_x", "zoom_y", "min_sup", "sup_cex", "leg_cex", "sup_tcex", "hl_alpha"),
       number = c("man_w", "man_h"),
       text   = "title")
     output$dl_proj <- shiny::downloadHandler(
@@ -1549,7 +1646,8 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
         out <- list(app = "SangeRly", type = "visualisation", format = 2L, saved = format(Sys.time(), "%Y-%m-%d %H:%M:%S"),
                     tree = if (is.null(tr)) NULL else list(newick = paste(ape::write.tree(tr), collapse = ""), from = .vz_or(input$src, "nj")),
                     table = tab, inputs = vals, columns = cols, outgroup = as.list(as.character(input$outgroup)),
-                    sup_col = input$sup_col, annot = unname(annot),
+                    sup_col = input$sup_col, sup_tcol = input$sup_tcol, annot = unname(annot),
+                    manual = list(tcol = as.list(rv$tcol), hl = unname(rv$hl)),
                     edits = if (length(ed)) as.list(ed) else list(),
                     tree_xy = c(rv$tx, rv$ty), legends = rv$leg_xy)
         writeLines(jsonlite::toJSON(out, auto_unbox = TRUE, null = "null", na = "null", pretty = TRUE, digits = NA), file, useBytes = TRUE)
@@ -1643,6 +1741,9 @@ visualServer <- function(id, nj = shiny::reactive(NULL), iq = shiny::reactive(NU
       for (i in proj_ids$number) if (!is.null(iv[[i]]) && is.finite(num(iv[[i]]))) shiny::updateNumericInput(session, i, value = num(iv[[i]]))
       for (i in proj_ids$text)   if (!is.null(iv[[i]])) shiny::updateTextInput(session, i, value = chr(iv[[i]])[1])
       if (!is.null(p$sup_col)) session$sendCustomMessage("sg_setcolor", list(id = ns("sup_col"), value = chr(p$sup_col)[1]))
+      if (!is.null(p$sup_tcol)) session$sendCustomMessage("sg_setcolor", list(id = ns("sup_tcol"), value = chr(p$sup_tcol)[1]))
+      tcl <- unlist(p$manual$tcol); rv$tcol <- if (length(tcl)) tcl else character()
+      rv$hl <- lapply(p$manual$hl, function(h) list(tips = chr(h$tips), col = chr(h$col)[1], span = if (length(h$span)) chr(h$span)[1] else "tip"))
       shiny::showNotification(sprintf("Project opened (%d tips%s). The tree is stored in the project file.", ape::Ntip(tr),
                                       if (!is.null(p$saved)) paste0(", saved ", chr(p$saved)[1]) else ""), type = "message")
     })

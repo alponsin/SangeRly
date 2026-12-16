@@ -40,6 +40,7 @@ class ShinyHost(QObject):
         self._answered.connect(self._on_answered)
 
     def start(self, rscript="", root=""):
+        self.bridge.ensure_staged()                       # Store install: run R from the user folder, not from WindowsApps
         rscript = rscript or self.bridge.rscript or find_rscript()
         root = root or self.bridge.root or find_project_root()
         host = app_base() / "engine" / "shiny_host.R"
@@ -50,7 +51,7 @@ class ShinyHost(QObject):
             self.log.emit("[shiny] " + why)
             self.failed.emit(why)
             return False
-        env, portable = self.bridge._env()
+        env, portable = self.bridge._env(rscript)
         self.proc.setProcessEnvironment(env)
         port = _free_port()
         self.url = f"http://127.0.0.1:{port}"

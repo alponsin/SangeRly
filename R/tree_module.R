@@ -6,8 +6,8 @@
 #     (needs the 'processx' package; without it the run blocks the app until it ends).
 #
 # Packages:  install.packages(c("ape", "processx"))      optional: phangorn (midpoint rooting)
-# Program :  iqtree2 / iqtree3 (https://iqtree.github.io): put it in the app folder (IQTREE/...), on the PATH,
-#            or give its full path in the tab.
+# Program :  iqtree2 / iqtree3 (https://iqtree.github.io): choose the file in the tab (it is remembered), or put it in the app
+#            folder (IQTREE/...) or on the PATH.
 
 # ---------------------------------------------------------------------------------------------------
 # Core functions (no Shiny)
@@ -296,6 +296,7 @@ treeUI <- function(id) {
     shiny::div(style = "display:flex;gap:6px;flex-wrap:wrap;margin-top:8px",
                dl(paste0(prefix, "_nwk"), "Newick"), dl(paste0(prefix, "_png"), "PNG"), dl(paste0(prefix, "_pdf"), "PDF"))
   shiny::div(class = "container-fluid",
+    shiny::tags$style(shiny::HTML(".alert-danger{color:#842029!important}.alert-danger code{color:#842029;background:rgba(255,255,255,.6)}.alert-warning{color:#664d03!important}")),
     if (!have_ape) shiny::div(class = "alert alert-danger", "The 'ape' package is required: install.packages(\"ape\")"),
     shiny::fluidRow(class = "sg-siderow",
       shiny::column(4,
@@ -333,7 +334,7 @@ treeUI <- function(id) {
           shiny::numericInput(ns("iq_seed"), "Random seed (empty = random)", NA, step = 1),
           shiny::textInput(ns("iq_extra"), "Extra IQ-TREE arguments (optional)", "", placeholder = "-mset JC,K80,HKY,GTR"),
           shiny::uiOutput(ns("iq_out_ui")),
-          shiny::uiOutput(ns("iq_path_ui")),     # only shown when IQ-TREE is not found automatically
+          shiny::uiOutput(ns("iq_path_ui")),
           shiny::uiOutput(ns("iq_found")),
           shiny::div(style = "display:flex;gap:6px;flex-wrap:wrap",
             shiny::actionButton(ns("run_iq"), "Run IQ-TREE", icon = shiny::icon("play"), class = "btn-primary"),
@@ -416,7 +417,7 @@ treeUI <- function(id) {
             DT::dataTableOutput(ns("dist_tbl")))))))
 }
 
-treeServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::reactive(NULL)) {
+treeServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::reactive(NULL), tools = NULL) {
   shiny::moduleServer(id, function(input, output, session) {
     rv <- shiny::reactiveValues(file_aln = NULL, nj = NULL, iq = NULL, msg = NULL, running = FALSE, proc = NULL,
                                 iq_log = character(), iq_pct = 0L, t0 = NULL, tick = 0L, dir = NULL, prefix = NULL,
@@ -468,12 +469,8 @@ treeServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::re
     })
 
     # ---- IQ-TREE binary -----------------------------------------------------------------------------
-    output$iq_path_ui <- shiny::renderUI({
-      if (nzchar(.iq_find(""))) NULL      # bundled or on the PATH: no need to ask for a path
-      else shiny::textInput(session$ns("iq_path"), "Path to IQ-TREE (not found automatically)", "",
-                            placeholder = "D:/alponsin/sangerly/IQTREE/bin/iqtree3.exe")
-    })
-    iq_bin <- shiny::reactive(.iq_find(.nz(input$iq_path, "")))
+    output$iq_path_ui <- shiny::renderUI(NULL)       # IQ-TREE is set up in More > External programs
+    iq_bin <- shiny::reactive({ if (!is.null(tools)) tools$iqtree() else .iq_find("") })
     output$iq_out_ui <- shiny::renderUI({
       if (!(nzchar(Sys.getenv("SANGERLY_DESKTOP")) || interactive())) return(NULL)
       shiny::tagList(
@@ -488,19 +485,23 @@ treeServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::re
                  "Choose the folder for the IQ-TREE files", if (is.null(input$iq_outdir)) "" else input$iq_outdir)
     })
     output$iq_found <- shiny::renderUI({
-      last <- if (!is.null(rv$dir) && nzchar(out_base()))
-        shiny::helpText(paste("Last run folder:", rv$dir)) else NULL
-      if (nzchar(iq_bin())) shiny::tagList(shiny::helpText(paste("IQ-TREE found:", iq_bin())), last)
-      else shiny::div(class = "alert alert-warning",
-                      "IQ-TREE was not found. Download iqtree2/iqtree3 from iqtree.github.io, put it in the app folder ",
-                      "(IQTREE/...), add it to the PATH, or type its full path above. The NJ tree works without it ",
-                      "(except the 'Auto' model).")
+      last <- if (!is.null(rv$dir) && nzchar(out_base())) shiny::helpText(paste("Last run folder:", rv$dir)) else NULL
+      if (nzchar(iq_bin())) shiny::tagList(shiny::helpText(shiny::span(style = "color:#198754;", "\u2714 IQ-TREE ready")), last)
+      else shiny::div(class = "alert alert-warning", "IQ-TREE is not available. Set it up in ", .sg_tools_link(),
+                      ". The NJ tree works without it (except the 'Auto' model).")
     })
+
 
     # ---- IQ-TREE: result parsing -----------------------------------------------------------------------
     finish_iq <- function(exit = NA) {
       pre <- rv$prefix; tf <- paste0(pre, ".treefile"); lg <- paste0(pre, ".log")
       rv$iq_log <- if (file.exists(lg)) readLines(lg, warn = FALSE) else rv$iq_log
+      if (!file.exists(tf) && !is.na(exit) && .mm2_dll_missing(exit)) {
+        set_msg(paste0("Windows could not start IQ-TREE because a DLL is missing. ",
+                       { r <- .sg_dll_report(iq_bin(), "IQ-TREE")
+                         if (nzchar(r)) r else "The DLLs were copied next to the program just now: press Run IQ-TREE again. If it still fails, choose the .dll files that come with iqtree3.exe together with it (Ctrl+A in the folder)." }), "danger")
+        rv$iq_pct <- 0L; return(invisible())
+      }
       if (!file.exists(tf)) {
         set_msg(paste("IQ-TREE ended without a tree.", if (!is.na(exit)) paste("Exit status", exit, "."),
                       "Last lines of the log:", paste(utils::tail(rv$iq_log, 6), collapse = " | ")), "danger")
@@ -544,6 +545,8 @@ treeServer <- function(id, aln_all = shiny::reactive(NULL), aln_trim = shiny::re
       if (is.null(a)) { set_msg("Provide an alignment with at least 3 sequences first.", "warning"); return(invisible()) }
       if (!nzchar(bin)) { set_msg("IQ-TREE was not found (see the message under the IQ-TREE settings).", "warning"); return(invisible()) }
       if (isTRUE(rv$running)) { set_msg("IQ-TREE is already running.", "info"); return(invisible()) }
+      dll_msg <- .sg_dll_report(bin, "IQ-TREE")          # copies missing DLLs next to the program; reports those it cannot find
+      if (nzchar(dll_msg)) { set_msg(dll_msg, "danger"); return(invisible()) }
       dir <- run_dir("iqtree")
       fasta <- file.path(dir, "alignment.fasta"); prefix <- file.path(dir, run_base())
       writeLines(msa_fasta_text(a), fasta)
