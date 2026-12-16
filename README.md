@@ -46,6 +46,11 @@ python run.py
 
 On the first start R loads its packages, which takes longer. If the log says "Rscript was not found", open **Settings** in the window and choose `Rscript` and the folder with `app.R`.
 
+## Web version
+
+Try SangeRly in your browser, with nothing to install: **[ap-project.shinyapps.io/sangerly](https://ap-project.shinyapps.io/sangerly/)**
+
+Files you upload are processed on the shinyapps.io server, not on your computer. For unpublished or sensitive sequences, use the desktop version. Some features may differ from the desktop version.
 ### The Shiny app only (in the browser)
 
 ```r
